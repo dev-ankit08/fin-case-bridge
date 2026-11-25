@@ -1,14 +1,14 @@
-"""Fin -> Case bridge. Two ways to act on a Salesforce Case:
-  POST /case/direct  instant: the bridge calls the Salesforce REST API itself and answers Fin straight away.
-  POST /case/recipe  async: the bridge starts a MeshMesh agent with the case-management recipe, then posts the result
-                     to the Wait-for-webhook URL Fin supplied in callback_url.
+"""Fin -> Case bridge. Both ways act on a Salesforce Case through a MeshMesh agent and answer Fin with 202; the result is
+posted later to the Wait-for-webhook URL Fin supplied in callback_url:
+  POST /case/direct  the agent gets a plain prompt (no recipe attached).
+  POST /case/recipe  the agent gets the same task with the case-management recipe attached.
 Auth: Authorization: Bearer <FIN_BEARER_TOKEN>. No validation or policy by design."""
 import hmac, json, socket, threading, uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlparse
 import urllib.request
 
-import config, meshmesh, salesforce
+import config, meshmesh
 
 
 def post_webhook(url, payload):
@@ -20,12 +20,12 @@ def post_webhook(url, payload):
         config.log("webhook_failed", request_id=payload.get("request_id"), error=str(e)[:200])
 
 
-def recipe_job(body, rid):
+def case_job(body, rid, use_recipe):
     try:
-        result = meshmesh.run_recipe(body, rid)
+        result = meshmesh.run_agent(body, rid, use_recipe)
     except Exception as e:
         result = {"status": "failed", "message": str(e)[:400]}
-    config.log("recipe_done", request_id=rid, **result)
+    config.log("case_done", request_id=rid, way="recipe" if use_recipe else "direct", **result)
     if body.get("callback_url"):
         post_webhook(body["callback_url"], {"request_id": rid, "status": result["status"], "message": result["message"],
                                             "action": str(body.get("action", "")), "case_number": str(body.get("case_number", ""))})
@@ -63,7 +63,7 @@ class Handler(BaseHTTPRequestHandler):
     def do_GET(self):
         u = urlparse(self.path)
         if u.path == "/health":
-            return self.send(200, {"ok": True, "salesforce_org": config.SF_ORG, "meshmesh_authorised": meshmesh.is_authorised(),
+            return self.send(200, {"ok": True, "meshmesh_authorised": meshmesh.is_authorised(),
                                    "recipe_ready": (config.DATA / "recipe.json").exists()})
         if u.path in ("/oauth/start", "/oauth/callback") and not self.local():
             return self.send(403, {"error": "local only"})
@@ -86,17 +86,11 @@ class Handler(BaseHTTPRequestHandler):
         except ValueError:
             return self.send(400, {"ok": False, "message": "body must be JSON"})
         path = urlparse(self.path).path
-        if path == "/case/direct":
-            try:
-                out = salesforce.run(body)
-            except Exception as e:
-                out = {"ok": False, "action": str(body.get("action", "")), "case_number": str(body.get("case_number", "")), "message": str(e)[:400]}
-            config.log("direct", **{k: out[k] for k in ("ok", "action", "case_number", "message")})
-            return self.send(200, out)
-        if path == "/case/recipe":
+        if path in ("/case/direct", "/case/recipe"):
+            use_recipe = path.endswith("recipe")
             rid = "case_" + uuid.uuid4().hex[:8]
-            config.log("recipe_request", request_id=rid, action=body.get("action"), case_number=body.get("case_number"))
-            threading.Thread(target=recipe_job, args=(body, rid), daemon=True).start()
+            config.log("case_request", request_id=rid, way="recipe" if use_recipe else "direct", action=body.get("action"), case_number=body.get("case_number"))
+            threading.Thread(target=case_job, args=(body, rid, use_recipe), daemon=True).start()
             return self.send(202, {"accepted": True, "request_id": rid, "message": "Working on it. The result will follow."})
         self.send(404, {"error": "not found"})
 
@@ -104,5 +98,5 @@ class Handler(BaseHTTPRequestHandler):
 if __name__ == "__main__":
     if not config.TOKEN:
         raise SystemExit("Set FIN_BEARER_TOKEN in .env first.")
-    print(f"Case bridge on http://localhost:{config.PORT}  (org alias: {config.SF_ORG})", flush=True)
+    print(f"Case bridge on http://localhost:{config.PORT}", flush=True)
     DualStack(("::", config.PORT), Handler).serve_forever()

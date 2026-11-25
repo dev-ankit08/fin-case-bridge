@@ -13,7 +13,6 @@ for line in (ROOT / ".env").read_text(encoding="utf-8").splitlines() if (ROOT / 
 
 PORT = int(os.environ.get("PORT", "8788"))
 TOKEN = os.environ.get("FIN_BEARER_TOKEN", "")
-SF_ORG = os.environ.get("SF_TARGET_ORG", "devhub")
 MCP_URL = os.environ.get("MESHMESH_MCP_URL", "https://gateway.meshmesh.io/mcp")
 CONNECTION_ID = os.environ.get("MESHMESH_CONNECTION_ID", "")
 POLL_SECONDS = float(os.environ.get("POLL_SECONDS", "6"))
