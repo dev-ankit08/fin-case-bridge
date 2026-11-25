@@ -13,6 +13,8 @@ Both answer `202 {accepted, request_id, message}` straight away and later post t
 
 Actions: `comment`, `close`, `update`. The result message states the old and new value, for example `Case 00001044 status has been updated from 'Working' to 'New'.`
 
+Full details: [docs/Fin-Case-Bridge-Technical-Guide.md](docs/Fin-Case-Bridge-Technical-Guide.md)
+
 ## Setup
 
 1. Python 3.10+.
