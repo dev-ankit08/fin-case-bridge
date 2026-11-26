@@ -8,7 +8,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlparse
 import urllib.request
 
-import config, meshmesh
+import config, intercom, jobs, meshmesh, salesforce
 
 
 def post_webhook(url, payload):
@@ -25,7 +25,11 @@ def case_job(body, rid, use_recipe):
         result = meshmesh.run_agent(body, rid, use_recipe)
     except Exception as e:
         result = {"status": "failed", "message": str(e)[:400]}
+    jobs.finish(rid, result["status"], result["message"])
     config.log("case_done", request_id=rid, way="recipe" if use_recipe else "direct", **result)
+    job = jobs.get(rid)
+    if job:  # say it in the chat without being asked
+        config.log("intercom_notify", request_id=rid, result=intercom.notify(job))
     if body.get("callback_url"):
         post_webhook(body["callback_url"], {"request_id": rid, "status": result["status"], "message": result["message"],
                                             "action": str(body.get("action", "")), "case_number": str(body.get("case_number", ""))})
@@ -64,7 +68,8 @@ class Handler(BaseHTTPRequestHandler):
         u = urlparse(self.path)
         if u.path == "/health":
             return self.send(200, {"ok": True, "meshmesh_authorised": meshmesh.is_authorised(),
-                                   "recipe_ready": (config.DATA / "recipe.json").exists()})
+                                   "recipe_ready": (config.DATA / "recipe.json").exists(),
+                                   "case_info_ready": salesforce.is_configured(), "notify_ready": intercom.enabled()})
         if u.path in ("/oauth/start", "/oauth/callback") and not self.local():
             return self.send(403, {"error": "local only"})
         if u.path == "/oauth/start":
@@ -90,13 +95,56 @@ class Handler(BaseHTTPRequestHandler):
             use_recipe = path.endswith("recipe")
             rid = "case_" + uuid.uuid4().hex[:8]
             config.log("case_request", request_id=rid, way="recipe" if use_recipe else "direct", action=body.get("action"), case_number=body.get("case_number"))
+            jobs.start(rid, "recipe" if use_recipe else "direct", body)
             threading.Thread(target=case_job, args=(body, rid, use_recipe), daemon=True).start()
             return self.send(202, {"accepted": True, "request_id": rid, "message": "Working on it. The result will follow."})
+        if path == "/case/status":
+            return self.send(200, case_status(body))
+        if path == "/case/info":
+            return self.send(200, case_info(body))
         self.send(404, {"error": "not found"})
+
+
+def case_status(body):
+    """How a request is going. Looked up by request_id, or by case_number (the latest request for that case)."""
+    rid = str(body.get("request_id") or "").strip()
+    email = str(body.get("requestor_email") or "").strip().lower()
+    if rid:
+        j = jobs.get(rid)
+    elif body.get("case_number") and not body.get("conversation_id"):
+        j = jobs.latest_for_case(body.get("case_number"), email)
+    else:  # "what happened to my request?": the latest request started from this conversation
+        j = jobs.latest_for_conversation(body.get("conversation_id")) or (jobs.latest_for_case(body.get("case_number"), email) if body.get("case_number") else None)
+    if j is None or (email and j["requestor_email"] and j["requestor_email"] != email):
+        return {"ok": False, "status": "unknown", "message": "I could not find that request."}
+    config.log("case_status", request_id=j["request_id"], status=j["status"])
+    return {"ok": True, "request_id": j["request_id"], "status": j["status"], "action": j["action"], "case_number": j["case_number"],
+            "message": j["message"] or "Still working on it.", "started_at": j["started_at"], "finished_at": j["finished_at"]}
+
+
+def case_info(body):
+    """Read-only details about one Case (any field the customer asks for). Never writes to Salesforce."""
+    rid = str(body.get("request_id") or "").strip()
+    asks_fields = bool(str(body.get("fields") or "").strip() or str(body.get("include") or "").strip())
+    no_case = not str(body.get("case_number") or "").strip()
+    if (rid or no_case) and not asks_fields:  # no request ID needed: fall back to this conversation's latest request
+        s = case_status(body)  # a request ID and no field question: report how that request is going, whatever the case's contact email is
+        if s.get("ok"):
+            return s
+    config.log("case_info", case_number=body.get("case_number"), fields=str(body.get("fields", ""))[:120], include=str(body.get("include", ""))[:60])
+    try:
+        return salesforce.case_info(body)
+    except salesforce.SfError as e:
+        config.log("case_info_failed", error=str(e)[:200])
+        return {"ok": False, "message": str(e)}
+    except Exception as e:  # never leak internals to the customer
+        config.log("case_info_failed", error=str(e)[:200])
+        return {"ok": False, "message": "I could not read that case right now. Please try again in a moment."}
 
 
 if __name__ == "__main__":
     if not config.TOKEN:
         raise SystemExit("Set FIN_BEARER_TOKEN in .env first.")
+    jobs.load()
     print(f"Case bridge on http://localhost:{config.PORT}", flush=True)
     DualStack(("::", config.PORT), Handler).serve_forever()
