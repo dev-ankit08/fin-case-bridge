@@ -17,10 +17,6 @@ MCP_URL = os.environ.get("MESHMESH_MCP_URL", "https://gateway.meshmesh.io/mcp")
 CONNECTION_ID = os.environ.get("MESHMESH_CONNECTION_ID", "")
 POLL_SECONDS = float(os.environ.get("POLL_SECONDS", "6"))
 MAX_RUN_MINUTES = float(os.environ.get("MAX_RUN_MINUTES", "10"))
-# Read-only Case lookups (POST /case/info). Either SF_AUTH_URL (the CLI's sfdxAuthUrl) or SF_ACCESS_TOKEN + SF_INSTANCE_URL (testing only).
-SF_AUTH_URL = os.environ.get("SF_AUTH_URL", "")
-SF_ACCESS_TOKEN = os.environ.get("SF_ACCESS_TOKEN", "")
-SF_INSTANCE_URL = os.environ.get("SF_INSTANCE_URL", "")
 # Tell the customer in the Fin conversation when a request finishes (needs a token and a bot/admin id).
 INTERCOM_TOKEN = os.environ.get("INTERCOM_ACCESS_TOKEN", "")
 INTERCOM_ADMIN_ID = os.environ.get("INTERCOM_ADMIN_ID", "")
@@ -28,7 +24,6 @@ INTERCOM_ADMIN_ID = os.environ.get("INTERCOM_ADMIN_ID", "")
 INTERCOM_SENDER_ID = os.environ.get("INTERCOM_SENDER_ADMIN_ID", "") or INTERCOM_ADMIN_ID
 INTERCOM_API_BASE = os.environ.get("INTERCOM_API_BASE", "https://api.intercom.io")
 INTERCOM_REPLY_TYPE = "note" if os.environ.get("INTERCOM_REPLY_TYPE", "comment") == "note" else "comment"
-CASE_INFO_REQUIRE_EMAIL_MATCH = os.environ.get("CASE_INFO_REQUIRE_EMAIL_MATCH", "true").lower() != "false"
 
 
 def log(kind, **fields):

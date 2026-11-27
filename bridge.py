@@ -1,14 +1,16 @@
-"""Fin -> Case bridge. Both ways act on a Salesforce Case through a MeshMesh agent and answer Fin with 202; the result is
-posted later to the Wait-for-webhook URL Fin supplied in callback_url:
+"""Fin -> Case bridge. Carries out a customer's request on one Salesforce Case through a MeshMesh agent:
   POST /case/direct  the agent gets a plain prompt (no recipe attached).
   POST /case/recipe  the agent gets the same task with the case-management recipe attached.
+  POST /case/status  how a request is going, by request ID, case number or conversation.
+Both change endpoints answer 202 at once. When the job ends, the result is posted into the Fin conversation as Fin
+(intercom.py), and also to callback_url if one was sent. Case details are read by Fin straight from Salesforce, not here.
 Auth: Authorization: Bearer <FIN_BEARER_TOKEN>. No validation or policy by design."""
 import hmac, json, socket, threading, uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlparse
 import urllib.request
 
-import config, intercom, jobs, meshmesh, salesforce
+import config, intercom, jobs, meshmesh
 
 
 def post_webhook(url, payload):
@@ -69,7 +71,7 @@ class Handler(BaseHTTPRequestHandler):
         if u.path == "/health":
             return self.send(200, {"ok": True, "meshmesh_authorised": meshmesh.is_authorised(),
                                    "recipe_ready": (config.DATA / "recipe.json").exists(),
-                                   "case_info_ready": salesforce.is_configured(), "notify_ready": intercom.enabled()})
+                                   "notify_ready": intercom.enabled()})
         if u.path in ("/oauth/start", "/oauth/callback") and not self.local():
             return self.send(403, {"error": "local only"})
         if u.path == "/oauth/start":
@@ -100,8 +102,6 @@ class Handler(BaseHTTPRequestHandler):
             return self.send(202, {"accepted": True, "request_id": rid, "message": "Working on it. The result will follow."})
         if path == "/case/status":
             return self.send(200, case_status(body))
-        if path == "/case/info":
-            return self.send(200, case_info(body))
         self.send(404, {"error": "not found"})
 
 
@@ -119,27 +119,8 @@ def case_status(body):
         return {"ok": False, "status": "unknown", "message": "I could not find that request."}
     config.log("case_status", request_id=j["request_id"], status=j["status"])
     return {"ok": True, "request_id": j["request_id"], "status": j["status"], "action": j["action"], "case_number": j["case_number"],
+            "request": j.get("request", ""),
             "message": j["message"] or "Still working on it.", "started_at": j["started_at"], "finished_at": j["finished_at"]}
-
-
-def case_info(body):
-    """Read-only details about one Case (any field the customer asks for). Never writes to Salesforce."""
-    rid = str(body.get("request_id") or "").strip()
-    asks_fields = bool(str(body.get("fields") or "").strip() or str(body.get("include") or "").strip())
-    no_case = not str(body.get("case_number") or "").strip()
-    if (rid or no_case) and not asks_fields:  # no request ID needed: fall back to this conversation's latest request
-        s = case_status(body)  # a request ID and no field question: report how that request is going, whatever the case's contact email is
-        if s.get("ok"):
-            return s
-    config.log("case_info", case_number=body.get("case_number"), fields=str(body.get("fields", ""))[:120], include=str(body.get("include", ""))[:60])
-    try:
-        return salesforce.case_info(body)
-    except salesforce.SfError as e:
-        config.log("case_info_failed", error=str(e)[:200])
-        return {"ok": False, "message": str(e)}
-    except Exception as e:  # never leak internals to the customer
-        config.log("case_info_failed", error=str(e)[:200])
-        return {"ok": False, "message": "I could not read that case right now. Please try again in a moment."}
 
 
 if __name__ == "__main__":

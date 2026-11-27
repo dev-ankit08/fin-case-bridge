@@ -51,6 +51,7 @@ def start(request_id, way, body):
             "action": str(body.get("action", "")), "case_number": str(body.get("case_number", "")),
             "requestor_email": str(body.get("requestor_email", "")).strip().lower(),
             "conversation_id": str(body.get("conversation_id", "")).strip(),
+            "request": str(body.get("request", "")).strip()[:300],
             "message": "", "started_at": _now(), "finished_at": "",
         }
         _trim()

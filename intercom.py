@@ -16,11 +16,12 @@ def message_for(job):
     """Plain text for the customer. `job` is the finished record from jobs.py."""
     digits = "".join(c for c in str(job.get("case_number") or "") if c.isdigit())
     case = digits.zfill(8) if digits else "your case"
-    what = _PHRASE.get(job.get("action", ""), "change")
+    what = _PHRASE.get(job.get("action", ""))
+    target = f"to {what} case {case}" if what else f"on case {case}"  # a generic request has no fixed action
     if job.get("status") == "succeeded":
-        head = f"Your request to {what} case {case} has been completed."
+        head = f"Your request {target} has been completed."
     else:
-        head = f"Your request to {what} case {case} could not be completed."
+        head = f"Your request {target} could not be completed."
     detail = (job.get("message") or "").strip()
     return f"{head} {detail}".strip() + f"\n(Request ID: {job.get('request_id')})"
 

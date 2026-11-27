@@ -170,19 +170,28 @@ END_LINE = "\nEnd with exactly one line: RESULT: SUCCEEDED - <one plain sentence
 
 # The "direct" way: a plain prompt, no recipe attached. It carries the essentials a recipe would otherwise hold.
 DIRECT_PROMPT = (
-    "Make one change on one Salesforce Case in the connected Salesforce org. " + TASK_JSON + "{task}\n"
-    "action comment: add one CaseComment (is_public true or false, default false). close: add the comment first if there is one, then set "
-    "Status to the status given, or to the org's closed status (normally Closed). update: change only the fields given (status, priority, "
-    "subject, description, origin, reason, type, or the field API names in 'fields').\n"
-    "Find the Case by CaseNumber (digits, zero-padded to 8). Change only that Case; never delete anything or touch any other record. "
+    "Carry out one customer request on one Salesforce Case in the connected Salesforce org. " + TASK_JSON + "{task}\n"
+    "The JSON has case_number and usually 'request' (the customer's own words). It may instead, or as well, have the older form: action "
+    "(comment, close or update) with comment, is_public, status, priority, subject, description, or 'fields' (field API names and values). "
+    "comment: add one CaseComment (is_public true or false, default false). close: add the comment first if there is one, then set Status "
+    "to the status given, or to the org's closed status (normally Closed).\n"
+    "To understand a request, read the Case field list (labels, API names, types, picklist values) with `sf sobject describe -s Case --json` "
+    "and map the customer's words to fields by label or API name, standard or custom (for example 'product' is Product__c). Then do what "
+    "the request asks on that Case only: update any standard or custom field, add a comment (private unless the customer asks for a visible one), "
+    "close or reopen it. A picklist value must be one of the active values: if it is not, change nothing and fail, listing the valid values. "
+    "If a field the customer names does not exist, or the request is unclear, change nothing and fail with a short reason. "
+    "If the request only asks for information, read it and report it, and change nothing.\n"
+    "Find the Case by CaseNumber (digits, zero-padded to 8). Change only that Case: never delete anything, never create or change any other "
+    "record (a comment on this Case is the only new record allowed), never change metadata or settings. "
     "Write with `sf api request rest` (POST for a comment, PATCH for a Case change, body from a file): `sf data update record` is blocked in this sandbox. "
     "Note the current values first and verify afterwards.\n"
-    "The result sentence states the old and the new value, with the case number as 8 digits, in these forms: "
-    "\"Case 00001044 status has been updated from 'Working' to 'New'.\" (priority, subject etc. likewise; an empty old value is (empty)); "
-    "several fields: \"Case 00001044 has been updated: status from 'Working' to 'New', priority from 'Low' to 'High'.\"; "
+    "The result sentence states the old and the new value, using field labels, with the case number as 8 digits, in these forms: "
+    "\"Case 00001044 status has been updated from 'Working' to 'New'.\" (any other field likewise, by its label; an empty old value is (empty)); "
+    "several fields: \"Case 00001044 has been updated: Product from (empty) to 'GC5060', SLA Violation from 'No' to 'Yes'.\"; "
     "unchanged: \"Case 00001044 already has status 'New'; nothing was changed.\"; "
     "closing: \"Case 00001044 has been closed: status updated from 'Working' to 'Closed'.\" plus \" A private closing comment was added.\" when a comment was added; "
-    "comment: \"A private comment has been added to case 00001044.\" (or public). No API names, no Ids." + END_LINE)
+    "comment: \"A private comment has been added to case 00001044.\" (or public); several kinds of change together: join the sentences. "
+    "No API names, no Ids." + END_LINE)
 
 RECIPE_PROMPT = "Follow the attached recipe 'Manage a Salesforce Case' on the connected Salesforce org. " + TASK_JSON + "{task}" + END_LINE
 
