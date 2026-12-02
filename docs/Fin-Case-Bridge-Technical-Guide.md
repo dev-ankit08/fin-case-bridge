@@ -377,7 +377,9 @@ Its Fin prompt: call it straight away for "how is my request going" or "what hap
 ```
 Its Fin prompt: reply with the message from the response exactly as returned, in one short message; add a `login_url` as a link; no explanations, questions or offers of further help (an earlier, looser prompt let Fin reword a logout answer and add its own question).
 
-To publish a connector change Intercom needs a passing live test. For the action connectors use a private comment on a throwaway case.
+**Headers.** Every connector has customer authentication on (Security tab: "Authenticate customers who match your authentication rules"). Intercom then adds `X-Intercom-Verified-Email` (the verified user email) and `X-Intercom-Messenger-Security` by itself; the only header to add by hand is `Content-Type: application/json`. Do not add a second, manual `X-Intercom-Verified-Email: {{email}}`: it would carry an unverified email next to the verified one. "Validate missing attributes" is on.
+
+To publish a connector change Intercom needs a passing live test. For the action connectors use a private comment on a throwaway case. After any edit, re-run the test on the API tab ("Configuration has changed since the last test") before **Set live** is enabled.
 
 ### 10.2 Procedure `Case Assistant (Case Bridge PoC)`
 Channel **Web**; audience **Fin PoC tester**. Trigger: the customer wants to change data on one existing support case, identified by case number: any standard or custom field, a comment, closing or reopening. The steps:
@@ -398,7 +400,20 @@ The Procedure's own **Guidance & reasoning** section forbids closing questions (
 
 Edit the Procedure through Fin's assistant pane, review the diff, apply it, then publish to Fin Main with a version note.
 
-### 10.3 Welcome workflow (optional)
+### 10.3 Moving to another Intercom workspace
+In December 2026 the procedure and its connectors were copied from the first workspace to the **KrosFin** workspace (app ID `w8eqbjo3`), and the bridge now posts its completion messages there only. The first workspace and the Experience site that uses it were left as they were; a separate Experience site will use KrosFin. The copy, in order:
+
+1. **Bearer token.** In KrosFin, create the custom auth token `MeshMesh PoC Bridge` (type Text, prefix `Bearer`, key `Authorization`) holding the bridge's `FIN_BEARER_TOKEN`.
+2. **Four connectors** (10.1), built with Fin's assistant from a written spec, then each tested and set live. Check the headers afterwards: the assistant added a duplicate `X-Intercom-Verified-Email` header that had to be deleted.
+3. **Audience** `Fin PoC tester` with the tester emails joined by OR.
+4. **Procedure** (10.2) with the same trigger, 12 "use when" and 8 "do not use when" examples, custom guidance and steps, on Web with that audience; enabled and published to Fin Main.
+5. **Bridge.** Create an API token in KrosFin (Settings > Integrations > API tokens), copy it with the row's copy button (not the masked text), and run `scripts/set-intercom-secret.sh w8eqbjo3`. The script checks with Intercom's `/me` that the token belongs to that workspace, stores the token and its owner's admin ID in the AWS secret, prints the workspace's Fin admin ID and clears the clipboard. Put that ID in `deploy.env` as `INTERCOM_SENDER_ADMIN_ID` (KrosFin: `12007648`) and redeploy.
+
+The bridge holds one Intercom token, so it replies in one workspace at a time. A request started from another workspace still runs, but its completion message is not delivered.
+
+**Tested in KrosFin's procedure preview:** a change request gets the connect question (`login_required`), "No" gets "Nothing was changed.", "Is my MeshMesh account connected?" gets the account status, and "How is my request going?" calls Case request status. In the preview, `{{conversation.id}}` is the connector's test value (`12345`), so status can return an old test job saved under that ID; real Messenger conversations have their own IDs. Also seen in KrosFin: Fin adds "How can I help you with your case?" after answers despite the procedure guidance, probably from the workspace's own Communication style guidance (6.4).
+
+### 10.4 Welcome workflow (optional)
 The default Messenger greeting belongs to one shared workflow, `Fin Messenger`. To give case chats their own greeting without touching it, a second workflow `Case Management Welcome (Case Bridge PoC)` was added:
 
 - Trigger: a new conversation in the Fin Messenger, channel Web, audience Leads and Users, **page rule: current page URL contains `topic=cases`**.
@@ -442,7 +457,8 @@ If this goes beyond a PoC, add an ownership check to the change path (the reques
 | `config.py` | Reads `.env`; the JSON-lines event log. |
 | `deploy.env` | Non-secret settings added to the server's `.env` at deploy time (the sender admin ID, the public address, the connection name). |
 | `scripts/deploy-aws.sh` | Packages the code, uploads it to S3, and refreshes the server through Systems Manager. |
-| `scripts/add-intercom-secret.sh` | Copies the Intercom token and admin ID into the AWS secret (you run it yourself). |
+| `scripts/add-intercom-secret.sh` | Copies the Intercom token and admin ID from the first bridge's `.env` into the AWS secret (you run it yourself). |
+| `scripts/set-intercom-secret.sh` | Stores an Intercom token from the clipboard in the AWS secret after checking it belongs to the given workspace; prints the workspace's Fin admin ID (you run it yourself; see 10.3). |
 | `tests/` | Offline tests (no network): job registry, status, completion message, and per-user sign-in. |
 | `.env.example` | Settings template. |
 | `docs/` | This guide. |
@@ -496,7 +512,7 @@ One-time setup (an admin with the right AWS role does these; names are examples)
 4. **Instance.** Amazon Linux 2023, `t3.micro`, the role attached, an encrypted disk, IMDSv2 required, and a security group allowing port 8788 only from the CloudFront prefix list (`com.amazonaws.global.cloudfront.origin-facing`). Bootstrap it with a user-data script that installs Python 3.11, fetches the package, writes `.env` from the secret and enables the `systemd` unit.
 5. **Fixed IP and address.** Attach an Elastic IP; create a CloudFront distribution whose origin is the instance's public DNS name on HTTP 8788 (origin timeout 60 seconds, HTTPS only for viewers, caching disabled, all headers forwarded).
 6. **Public address.** Put the CloudFront address in `deploy.env` as `PUBLIC_BASE_URL`. Nothing else is needed for MeshMesh: each user signs in from the chat.
-7. **Completion messages.** Run `scripts/add-intercom-secret.sh` in a normal terminal (it handles a token).
+7. **Completion messages.** Copy the workspace's Intercom API token and run `scripts/set-intercom-secret.sh <app id>` in a normal terminal (it handles a token); put the Fin admin ID it prints in `deploy.env` as `INTERCOM_SENDER_ADMIN_ID`.
 8. **Exemption.** Ask the AWS account owners to exempt the instance from automatic stop policies (Cloud Custodian).
 
 **Every deployment:**
@@ -571,7 +587,10 @@ On the server, read the log through Systems Manager: `grep case_ /opt/fin-case-b
 | Job fails with "Sandbox not available - please try again" | MeshMesh is busy (seen when two requests start at the same moment) | Send the request again; the bridge does not retry |
 | Job fails listing valid values | The customer asked for a picklist value that does not exist | Expected; the customer picks one of the listed values |
 | Agent reports "org isn't attached" and the change fails | The agent used `sf data update record`, which the sandbox blocks | The prompt and recipe say to use `sf api request rest`; keep that |
-| `notify_ready: false`, no completion message | Intercom token or admin ID missing | Run `scripts/add-intercom-secret.sh`, then redeploy |
+| `notify_ready: false`, no completion message | Intercom token or admin ID missing | Run `scripts/set-intercom-secret.sh <app id>`, then redeploy |
+| `set-intercom-secret.sh` says "Access Token Invalid" | The clipboard held the masked `****` text or another value | Copy the token with the copy button in its row on the API tokens page, then run it again |
+| A request runs but its completion message never appears | The conversation is in a different workspace from the bridge's Intercom token | Point the bridge at that workspace (10.3) |
+| Set live is greyed out on a connector | The configuration changed since its last test | Re-run the test on the API tab |
 | `intercom_notify` logs `failed (401)` or `failed (404)` | Token lacks access, or the conversation ID is wrong or deleted | Check the token's scopes and the `conversation_id` field in the connector body |
 | The completion message shows a person's name and "X joined the conversation" | It was sent as a human admin | Set `INTERCOM_SENDER_ADMIN_ID` to the workspace's Fin admin and redeploy |
 | Fin adds "Let me look into that for you." or "Anything else I can help you with?" | Fin's own default lines (section 6.4) | Procedure guidance forbids them; if they persist, a workspace Guidance rule or the Fin Agent API are the next steps |
