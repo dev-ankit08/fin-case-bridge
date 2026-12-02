@@ -28,12 +28,16 @@ def message_for(job):
 
 def notify(job):
     """Post the result into the conversation. Returns a short status string for the log; never raises."""
-    cid = str(job.get("conversation_id") or "").strip()
+    return post(job.get("conversation_id"), message_for(job))
+
+
+def post(conversation_id, text):
+    """Post plain text into the conversation as Fin. Returns a short status string for the log; never raises."""
+    cid = str(conversation_id or "").strip()
     if not enabled():
         return "skipped: Intercom not configured"
     if not cid:
         return "skipped: no conversation id"
-    text = message_for(job)
     body = {"message_type": config.INTERCOM_REPLY_TYPE, "type": "admin", "admin_id": config.INTERCOM_SENDER_ID,
             "body": "<p>" + html.escape(text).replace("\n", "<br>") + "</p>"}
     req = urllib.request.Request(

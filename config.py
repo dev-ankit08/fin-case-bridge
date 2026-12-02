@@ -14,7 +14,10 @@ for line in (ROOT / ".env").read_text(encoding="utf-8").splitlines() if (ROOT / 
 PORT = int(os.environ.get("PORT", "8788"))
 TOKEN = os.environ.get("FIN_BEARER_TOKEN", "")
 MCP_URL = os.environ.get("MESHMESH_MCP_URL", "https://gateway.meshmesh.io/mcp")
-CONNECTION_ID = os.environ.get("MESHMESH_CONNECTION_ID", "")
+# The bridge's public address: sign-in links and the OAuth callback use it (on AWS, the CloudFront address).
+PUBLIC_BASE_URL = os.environ.get("PUBLIC_BASE_URL", f"http://localhost:{PORT}").rstrip("/")
+# Which of a user's Salesforce connections in MeshMesh to use when they have more than one (connection names, comma separated).
+SF_CONNECTION_NAMES = {w.strip().lower() for w in os.environ.get("SF_CONNECTION_NAMES", "").split(",") if w.strip()}
 POLL_SECONDS = float(os.environ.get("POLL_SECONDS", "6"))
 MAX_RUN_MINUTES = float(os.environ.get("MAX_RUN_MINUTES", "10"))
 # Tell the customer in the Fin conversation when a request finishes (needs a token and a bot/admin id).

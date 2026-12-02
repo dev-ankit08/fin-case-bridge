@@ -1,4 +1,4 @@
-"""Offline checks for the job registry and the read-only case lookup. No network, no Salesforce."""
+"""Offline checks for the job registry, request status and the completion message. No network, no Salesforce."""
 import json, sys, tempfile, unittest
 from pathlib import Path
 
@@ -120,18 +120,21 @@ class GenericRequestTest(Base):
     def test_request_reaches_the_agent_task_and_prompt_is_generic(self):
         import meshmesh
         seen = {}
-        def fake_call(name, args):
+        def fake_call(email, name, args):
+            seen["email"] = email
             if name == "start_agent":
                 seen["prompt"] = args["prompt"]
                 return {"agentId": "a1"}
             return {"status": "idle", "isExecuting": False, "waitingFor": "",
                     "recentMessages": [{"type": "assistant", "content": "RESULT: SUCCEEDED - done"}]}
         orig, meshmesh.call_tool = meshmesh.call_tool, fake_call
+        orig_cid, meshmesh.connection_id = meshmesh.connection_id, lambda e: "conn-" + e
         orig_sleep, meshmesh.time.sleep = meshmesh.time.sleep, lambda s: None
         try:
-            out = meshmesh.run_agent({"case_number": "1044", "request": "set SLA violation to Yes", "callback_url": "https://x"}, "case_t", False)
+            out = meshmesh.run_agent({"case_number": "1044", "request": "set SLA violation to Yes", "callback_url": "https://x"}, "case_t", False, "a@x.com")
         finally:
-            meshmesh.call_tool, meshmesh.time.sleep = orig, orig_sleep
+            meshmesh.call_tool, meshmesh.time.sleep, meshmesh.connection_id = orig, orig_sleep, orig_cid
+        self.assertEqual(seen["email"], "a@x.com")
         self.assertEqual(out["status"], "succeeded")
         self.assertIn('"request": "set SLA violation to Yes"', seen["prompt"])
         self.assertNotIn("callback_url", seen["prompt"])

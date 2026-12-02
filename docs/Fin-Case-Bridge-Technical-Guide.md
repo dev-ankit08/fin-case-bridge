@@ -1,6 +1,6 @@
 # Fin Case Bridge: Technical Guide
 
-How a customer chatting with Intercom Fin can ask for any data change on an existing Salesforce Case in their own words, ask about any detail of a case, and be told when a request has finished. Every change is made by a MeshMesh agent; case details are read by Fin straight from Salesforce. This guide describes the system as it is built and tested today.
+How a customer chatting with Intercom Fin can ask for any data change on an existing Salesforce Case in their own words, ask about any detail of a case, and be told when a request has finished. Every change is made by a MeshMesh agent **in the customer's own MeshMesh account**; case details are read by Fin straight from Salesforce. This guide describes the system as it is built and tested today.
 
 ## Contents
 1. [What it is](#1-what-it-is)
@@ -35,6 +35,7 @@ A customer on the Salesforce Experience site types something like *"Set the prod
 | Ask about any detail of a case (status, priority, owner, dates, contact, account, any custom field, latest public updates) | Fin's **Case info** connector reads Salesforce directly (no bridge) |
 | Ask how their request is going | Fin's **Case request status** connector, answered by the bridge from its job record, no request ID needed |
 | Learn that a request has finished | The bridge posts into the Fin conversation when the job ends |
+| Connect, check or disconnect their own MeshMesh account | Fin's **MeshMesh account** connector; a first change request asks to connect and gives a sign-in link (section 7) |
 
 **Two ways, one engine.** Both change endpoints run a MeshMesh agent on the connected org. They differ only in what the agent is given:
 
@@ -43,7 +44,7 @@ A customer on the Salesforce Experience site types something like *"Set the prod
 | **Direct** | a plain prompt, no recipe |
 | **Recipe** | the same task, with the case-management **recipe** (a stored runbook) attached |
 
-**Deliberately minimal.** There is no policy file, duplicate check, ownership check or approval step on changes: whatever the customer asks for on a Case is what the agent is asked to do, limited to that one Case. On the read side, Salesforce returns a case only when the customer's email matches the case contact (section 11). The bridge is about 600 lines of Python using only the standard library.
+**Deliberately minimal.** There is no policy file, duplicate check, ownership check or approval step on changes: whatever the customer asks for on a Case is what the agent is asked to do, limited to that one Case. On the read side, Salesforce returns a case only when the customer's email matches the case contact (section 11). The bridge is about 740 lines of Python using only the standard library.
 
 This is a separate project from the Fin to MeshMesh *configuration* bridge (`fin-meshmesh-poc`). The two share nothing in code and can run side by side.
 
@@ -54,18 +55,22 @@ This is a separate project from the Fin to MeshMesh *configuration* bridge (`fin
 ```mermaid
 flowchart LR
   C["Customer"] -->|"chat"| S["Experience site<br/>Messenger with signed JWT"]
-  S --> F["Intercom Fin<br/>Case Assistant procedure<br/>4 data connectors"]
-  F -->|"POST /case/direct, /case/recipe, /case/status<br/>Bearer token"| B
+  S --> F["Intercom Fin<br/>Case Assistant procedure<br/>5 data connectors"]
+  F -->|"POST /case/direct, /case/recipe, /case/status,<br/>/meshmesh/account, Bearer token"| B
   F -->|"Case info: GET query API<br/>Salesforce OAuth token"| SF
   subgraph BR["Case Bridge (Python, port 8788)"]
     B["bridge.py<br/>HTTP server"] --> J["case_job thread<br/>meshmesh.py"]
     B --> R[("jobs.json<br/>job registry")]
+    B --> U[("meshmesh-users.json<br/>one sign-in per user")]
+    J --> U
     J --> R
     J --> N["intercom.py<br/>completion message"]
     J --> L[("events.log")]
   end
-  J -->|"MCP over HTTPS<br/>OAuth with PKCE"| M["MeshMesh agent"]
-  M -->|"its own connection"| SF[("Salesforce org")]
+  J -->|"MCP over HTTPS<br/>the requester's own token"| M["MeshMesh agent<br/>in the requester's account"]
+  C -.->|"one-time sign-in link"| A["MeshMesh sign-in<br/>(AuthKit)"]
+  A -.->|"GET /oauth/callback"| B
+  M -->|"the user's own connection"| SF[("Salesforce org")]
   N -->|"REST reply as Fin"| F
   J -.->|"optional webhook<br/>if callback_url is sent"| F
 ```
@@ -75,8 +80,8 @@ flowchart LR
 | Customer to site | Intercom Messenger on the Case page | Signed JWT with the user's identity (section 11) |
 | Fin to bridge | Intercom **Data connectors**, HTTP POST with JSON | `Authorization: Bearer <FIN_BEARER_TOKEN>` |
 | Fin to Salesforce (case details) | Intercom **Data connector**, HTTP GET to the REST query API | The Intercom OAuth token "Salesforce - Production - 00DgL00000ZnN5mUAF" (scope `api refresh_token`), refreshed by Intercom |
-| Bridge to MeshMesh | MeshMesh MCP server `https://gateway.meshmesh.io/mcp` (JSON-RPC over HTTPS) | OAuth 2.0 with PKCE, one-time browser consent, tokens refresh automatically |
-| MeshMesh to Salesforce | A MeshMesh **connection** to the org, made once by an admin | Salesforce OAuth, the connecting user's permissions |
+| Bridge to MeshMesh | MeshMesh MCP server `https://gateway.meshmesh.io/mcp` (JSON-RPC over HTTPS) | OAuth 2.0 with PKCE, **one sign-in per Fin user** (their own MeshMesh account, same email), tokens refresh automatically, revoked on logout |
+| MeshMesh to Salesforce | Each user's own MeshMesh **connection** to the org, made in MeshMesh Studio | Salesforce OAuth, that user's permissions |
 | Bridge to Fin (completion message) | Intercom REST API, `POST /conversations/{id}/reply` | Intercom access token, posted as the workspace's Fin admin |
 | Bridge to Fin (optional webhook) | Fin Procedure **Wait for webhook** URL in `callback_url` | The URL itself is the secret |
 
@@ -93,7 +98,7 @@ flowchart LR
   subgraph AWS["AWS account, one region"]
     subgraph EC2["EC2 instance (Amazon Linux 2023)"]
       SVC["systemd service<br/>fin-case-bridge<br/>restarts on failure"]
-      DATA[("/opt/fin-case-bridge/data<br/>OAuth tokens, recipe id,<br/>jobs.json, events.log")]
+      DATA[("/opt/fin-case-bridge/data<br/>per-user MeshMesh tokens,<br/>jobs.json, events.log")]
       SVC --- DATA
     end
     SM["Secrets Manager<br/>fin-case-bridge/env"] -.->|"read at deploy"| EC2
@@ -110,9 +115,9 @@ flowchart LR
 | Address | A CloudFront distribution gives a fixed HTTPS address with a managed certificate and no domain. The origin is the instance's public DNS name on port 8788, plain HTTP, response timeout 60 seconds, caching disabled, all headers (including `Authorization`) forwarded. |
 | Network | The security group allows port 8788 only from the CloudFront origin-facing prefix list. The bearer token is still required. An Elastic IP keeps the origin address stable across stops and starts. |
 | Process | A `systemd` unit runs `python3.11 bridge.py` as an unprivileged user with `Restart=always`. |
-| Secrets | `fin-case-bridge/env` in Secrets Manager holds `FIN_BEARER_TOKEN`, `MESHMESH_CONNECTION_ID`, `PORT`, `INTERCOM_ACCESS_TOKEN`, `INTERCOM_ADMIN_ID`. `scripts/deploy-aws.sh` rewrites `.env` from it on every deploy. Non-secret settings live in the repo's `deploy.env`. |
+| Secrets | `fin-case-bridge/env` in Secrets Manager holds `FIN_BEARER_TOKEN`, `PORT`, `INTERCOM_ACCESS_TOKEN`, `INTERCOM_ADMIN_ID`. `scripts/deploy-aws.sh` rewrites `.env` from it on every deploy. Non-secret settings live in the repo's `deploy.env`. |
 | Access | Management is through AWS Systems Manager (no SSH, no open management port). The instance role can read the code bucket and that one secret. |
-| Sign-in | The MeshMesh sign-in is localhost-only. It is done once: sign in on a workstation (the OAuth redirect is `http://localhost:8788/...`), then move `meshmesh-oauth.json` to the server's `data/` folder. Refresh tokens are single use, so never keep two copies in use. |
+| Sign-in | Each Fin user signs in to their own MeshMesh account through a link in the chat. The OAuth redirect is the public address (`PUBLIC_BASE_URL` + `/oauth/callback`); tokens are kept per user in `data/meshmesh-users.json` (mode 600) on the encrypted disk. |
 | Automatic stops | The account's **Cloud Custodian** policy can stop the instance (seen once overnight: "User initiated shutdown" by CloudCustodian). The bridge is down until the instance is started again. Ask the AWS account owners for an exemption for this instance. |
 
 Typical cost is in the low tens of dollars a month (the instance, its fixed IP and its disk).
@@ -129,11 +134,12 @@ sequenceDiagram
   participant M as MeshMesh
   participant S as Salesforce
   C->>F: "Set the product of case 1044 to GC3040"
-  F->>B: POST /case/direct {case_number, request, conversation_id}
+  F->>B: POST /case/direct {case_number, request, requestor_email, conversation_id}
+  Note over B: the requester is signed in to MeshMesh<br/>(otherwise login_required, section 7.1)
   B->>B: save job (state running)
   B-->>F: 202 {accepted, request_id}
   F->>C: "Your request ID is case_ab12cd34. You can ask about the case or the request any time."
-  B->>M: start_agent (plain prompt, or recipe attached), mode build
+  B->>M: start_agent as the requester (their connection, plain prompt or their recipe), mode build
   loop every 6 seconds
     B->>M: get_agent_status
   end
@@ -144,9 +150,9 @@ sequenceDiagram
   F->>C: "Your request on case 00001044 has been completed. ..."
 ```
 
-1. **Fin collects** the case number and what the customer wants, in their own words, then calls the connector for the chosen way with `request` set to those words. The body also carries the Intercom `conversation_id`.
-2. **The bridge answers `202` at once** with a request ID, records the job as `running`, and runs it in a background thread.
-3. **The bridge starts a MeshMesh agent** in build mode on the configured connection, with the recipe attached for the recipe way.
+1. **Fin collects** the case number and what the customer wants, in their own words, then calls the connector for the chosen way with `request` set to those words. The body also carries the Intercom `conversation_id` and the customer's verified email as `requestor_email`.
+2. **The bridge checks the requester's MeshMesh sign-in.** If there is none, it answers `login_required` with a sign-in link and holds the request (section 7.1). Otherwise it **answers `202` at once** with a request ID, records the job as `running`, and runs it in a background thread.
+3. **The bridge starts a MeshMesh agent** in the requester's own MeshMesh account, in build mode on their Salesforce connection, with their copy of the recipe attached for the recipe way.
 4. **It polls** `get_agent_status` every 6 seconds. The job ends when the agent is no longer executing and its last message contains a `RESULT:` line, when the agent reports an error, or after 10 minutes.
 5. **It records the result** and posts the completion message into the conversation (section 6). If the request also carried a `callback_url`, the result is posted there too.
 
@@ -173,9 +179,9 @@ A job that was `running` when the bridge stopped can never finish, so on start-u
 | | Direct (`POST /case/direct`) | Recipe (`POST /case/recipe`) |
 |---|---|---|
 | Prompt | `DIRECT_PROMPT` in `meshmesh.py`: the task, the rules, the write method and the result sentence forms, all inline | `RECIPE_PROMPT`: "Follow the attached recipe 'Manage a Salesforce Case'" plus the task |
-| Recipe attached | No | Yes, via `referenceIds` (the ID saved in `data/recipe.json`) |
+| Recipe attached | No | Yes, via `referenceIds`: the recipe in the requester's own MeshMesh account, created from `recipe.md` on first use |
 | Where the rules live | In the prompt, in code | In `recipe.md`, stored in MeshMesh |
-| Change the behaviour by | Editing `DIRECT_PROMPT` and redeploying | Editing `recipe.md`, redeploying, and running `setup_recipe.py` on the server (updates the stored recipe in place) |
+| Change the behaviour by | Editing `DIRECT_PROMPT` and redeploying | Editing `recipe.md` and redeploying: each user's copy is rewritten on their next recipe request (the bridge compares a hash) |
 | Answer to Fin | `202`, result later | `202`, result later |
 | Result format | Same sentences | Same sentences |
 
@@ -248,15 +254,42 @@ or "…could not be completed. *reason*". A request sent in the older form (`act
 
 ## 7. How the bridge talks to MeshMesh
 
-`meshmesh.py` is a small MCP client written with the standard library.
+`meshmesh.py` is a small MCP client written with the standard library. **Every call runs in the requesting Fin user's own MeshMesh account**: MeshMesh Studio is per user, so the bridge keeps one sign-in per Fin email and never uses one user's account for another.
 
-**Sign-in (once).** Open `http://localhost:8788/oauth/start` and click Allow. The bridge:
-1. fetches `https://gateway.meshmesh.io/.well-known/oauth-protected-resource` to find the authorization server, then that server's metadata;
-2. registers itself as a public client (dynamic client registration, `token_endpoint_auth_method: none`) with redirect `http://localhost:8788/oauth/callback`;
-3. sends you to the authorize URL with a PKCE challenge (S256), a `state` value and `resource=<MCP URL>`;
-4. on `/oauth/callback` checks `state`, then exchanges the code plus the PKCE verifier for tokens.
+### 7.1 One MeshMesh account per Fin user
 
-Everything is stored in `data/meshmesh-oauth.json` (not committed). Access tokens live about 5 minutes. The bridge refreshes a token 30 seconds before it expires, one refresh at a time, because refresh tokens are single-use. `/oauth/*` answers only to localhost.
+```mermaid
+sequenceDiagram
+  participant C as Customer
+  participant F as Fin Procedure
+  participant B as Case Bridge
+  participant A as MeshMesh sign-in (AuthKit)
+  C->>F: "Set the product of case 1044 to GC3040"
+  F->>B: POST /case/direct {..., requestor_email}
+  B-->>F: 200 {status: login_required, login_url}
+  Note over B: request held with a single-use link (15 minutes)
+  F->>C: "Your MeshMesh account needs to be connected. Do you want to connect it now?"
+  C->>F: "Yes"
+  F->>C: the login_url as a link
+  C->>B: GET /meshmesh/connect?s=...
+  B-->>C: 302 to MeshMesh sign-in (email pre-filled)
+  C->>A: signs in and allows
+  A-->>B: GET /oauth/callback?code&state
+  B->>A: code + PKCE verifier for tokens (scope openid email offline_access)
+  Note over B: MeshMesh email must equal the Fin email,<br/>otherwise refused and the tokens revoked
+  B->>F: "Your MeshMesh account is connected. Your request on case 00001044 is now running (Request ID ...)"
+  Note over B: the held request runs as a normal job,<br/>its completion message follows by itself
+```
+
+- **Who is asking.** The action connectors send `requestor_email` from the customer's verified email attribute (`{{email}}`); it is not a data input, so Fin cannot be asked to fill in another address. The connectors only run for verified customers.
+- **Not signed in.** The change endpoints answer `200 {accepted: false, status: "login_required", login_url, message}` and hold the request. The link is short (`/meshmesh/connect?s=<state>`), works once and expires after 15 minutes.
+- **Sign-in.** On the first use the bridge reads the authorization server from `https://gateway.meshmesh.io/.well-known/oauth-protected-resource` and registers itself as a public client with redirect `PUBLIC_BASE_URL/oauth/callback` (registered again if that address changes). The authorize URL carries a PKCE challenge (S256), `state`, `resource=<MCP URL>`, scope `openid email offline_access` and `login_hint=<email>`.
+- **Same email only.** The callback reads the email from the `id_token` (falling back to the MeshMesh tool `get_user_details`). If it differs from the Fin email, the sign-in is refused, the new tokens are revoked and the chat is told why. Fully automatic sign-in without a click is not possible: MeshMesh (AuthKit) needs the person to sign in and consent once in a browser.
+- **The user's connection.** After sign-in, `list_connections` finds the user's ready Salesforce connection (type `salesforce…`, enabled, with credentials): the only one, or the one named in `SF_CONNECTION_NAMES`. With none, the chat says to add it in MeshMesh Studio.
+- **Afterwards.** Tokens are stored per user in `data/meshmesh-users.json` (not committed, mode 600). Access tokens live about 5 minutes; the bridge refreshes 30 seconds before expiry, one refresh at a time per user, because refresh tokens are single use. A refused refresh (`400` or `401`) forgets the user, so the next request asks to connect again.
+- **Logout.** `POST /meshmesh/account {action: "logout"}` revokes the refresh token and the access token at the AuthKit `revocation_endpoint` and forgets the user. MeshMesh's MCP has no sign-out tool, so the standard revoke endpoint is used. Tested: after logout the old refresh token is refused with `400 invalid_grant`.
+
+### 7.2 Calls and tools
 
 **Calls.** Plain JSON-RPC 2.0 POSTs to the one MCP URL: `initialize`, `notifications/initialized`, then `tools/call`. A tool result is `result.content[0].text` (a JSON string); a failure sets `isError`. The server is stateless.
 
@@ -267,8 +300,9 @@ Everything is stored in `data/meshmesh-oauth.json` (not committed). Access token
 | `start_agent` | Start the agent: `name`, `prompt`, `mode: "build"`, `connectionIds`, and `referenceIds` for the recipe way |
 | `get_agent_status` | Poll: `status`, `isExecuting`, `waitingFor`, `recentMessages` |
 | `continue_agent` | If the agent waits for a confirmation, reply "Approved. Proceed and finish the task." (at most 3 times) |
-| `reference_create` / `reference_write_files` | Run by `setup_recipe.py` to create or update the recipe |
-| `list_connections` | Not used at run time; handy to find `MESHMESH_CONNECTION_ID` and to check which MeshMesh account a sign-in belongs to |
+| `reference_create` / `reference_write_files` | Create the recipe in the user's account on first use, rewrite it when `recipe.md` changes |
+| `list_connections` | Find the user's Salesforce connection after sign-in |
+| `get_user_details` | The signed-in MeshMesh email, when the `id_token` has none |
 
 **Completion rule.** Not executing, and the last assistant message matches `RESULT: SUCCEEDED - ...` or `RESULT: FAILED - ...`. The text after the dash becomes the job's message.
 
@@ -301,7 +335,7 @@ Both ways carry the same task as JSON: only the fields Fin supplied (empty ones 
 
 These sentences are produced by the agent following instructions, not by code, so exact wording can vary slightly.
 
-**The recipe** (`recipe.md`) follows MeshMesh's recipe layout (Overview, Prerequisites, Steps, Rules). Its steps are: read the task, find the org alias with `sf org list --json`, look up the Case, work out what to change from the field list, do the task with the REST form, verify, report. `setup_recipe.py` creates it once (`reference_create`, kind `recipe`) and updates it afterwards (`reference_write_files`).
+**The recipe** (`recipe.md`) follows MeshMesh's recipe layout (Overview, Prerequisites, Steps, Rules). Its steps are: read the task, find the org alias with `sf org list --json`, look up the Case, work out what to change from the field list, do the task with the REST form, verify, report. The bridge creates it in each user's account on their first recipe request (`reference_create`, kind `recipe`) and rewrites it when `recipe.md` changes (`reference_write_files`).
 
 ---
 
@@ -311,13 +345,15 @@ All `POST` endpoints need `Authorization: Bearer <FIN_BEARER_TOKEN>` and a JSON 
 
 | Endpoint | Purpose | Answer |
 |---|---|---|
-| `GET /health` | Liveness and readiness | `{ok, meshmesh_authorised, recipe_ready, notify_ready}` |
-| `GET /oauth/start`, `/oauth/callback` | MeshMesh sign-in | Localhost only (`403` otherwise) |
-| `POST /case/direct` | Start a change, plain prompt | `202 {accepted, request_id, message}` |
-| `POST /case/recipe` | Start a change, recipe attached | `202 {accepted, request_id, message}` |
+| `GET /health` | Liveness and readiness | `{ok, meshmesh_users, notify_ready}` (a count, no emails) |
+| `GET /meshmesh/connect?s=<state>` | The sign-in link given in the chat | `302` to MeshMesh sign-in, or a page saying the link expired |
+| `GET /oauth/callback` | MeshMesh sign-in callback (public, protected by `state` and PKCE) | A short page; the result is also posted into the chat |
+| `POST /case/direct` | Start a change, plain prompt | `202 {accepted, request_id, message}`; `200 {accepted: false, status: "login_required", login_url, message}` if the requester is not signed in; `400 email_required` without `requestor_email` |
+| `POST /case/recipe` | Start a change, recipe attached | as `/case/direct` |
+| `POST /meshmesh/account` | The requester's own MeshMesh account: `action` = `status` (default), `connect` or `logout` | `{ok, connected, message}`, plus `login_url` for `connect` when not signed in |
 | `POST /case/status` | Report on a request | `{ok, request_id, status, action, case_number, request, message, started_at, finished_at}`, or `{ok: false, status: "unknown", message: "I could not find that request."}` |
 
-**Fields of `/case/direct` and `/case/recipe`:** `case_number`, `request` (the customer's own words), `conversation_id` (for the completion message and request lookup), and optionally `requestor_email` (ties the job to a requester), `callback_url` (webhook), and the older-form fields `action`, `comment`, `is_public`, `status`, `priority`, `subject`, `description`, `fields`.
+**Fields of `/case/direct` and `/case/recipe`:** `case_number`, `request` (the customer's own words), `conversation_id` (for the completion message and request lookup), `requestor_email` (**required**: the MeshMesh account the change runs in, and the requester of the job), and optionally `callback_url` (webhook), and the older-form fields `action`, `comment`, `is_public`, `status`, `priority`, `subject`, `description`, `fields`.
 
 **Fields of `/case/status`:** `request_id`, `conversation_id`, `case_number`, `requestor_email`. Lookup order: the request ID if given; otherwise the latest request from the conversation; otherwise the latest request for the case number.
 
@@ -337,12 +373,14 @@ All `POST` endpoints need `Authorization: Bearer <FIN_BEARER_TOKEN>` and a JSON 
 | `Case action - direct (Case Bridge PoC)` | `POST https://<address>/case/direct` | MeshMesh PoC Bridge (bearer) | any data change on one Case, plain prompt |
 | `Case action - recipe (Case Bridge PoC)` | `POST https://<address>/case/recipe` | MeshMesh PoC Bridge (bearer) | the same, with the recipe; only when the customer asks for it |
 | `Case request status (Case Bridge PoC)` | `POST https://<address>/case/status` | MeshMesh PoC Bridge (bearer) | how the latest request in the conversation is going |
+| `MeshMesh account (Case Bridge PoC)` | `POST https://<address>/meshmesh/account` | MeshMesh PoC Bridge (bearer) | check, connect or disconnect the customer's own MeshMesh account |
 | `Case info (Case Bridge PoC)` | `GET https://<my-domain>.my.salesforce.com/services/data/v68.0/query?q=<query in 6.1>` | Salesforce - Production - 00DgL00000ZnN5mUAF (OAuth) | any detail of a case, read-only |
 
 **Action connectors.** Inputs (text): `request` (**required**; the customer's request in their own words, including field names and new values), `case_number` (required), and optional `action`, `comment`, `is_public`, `status`, `priority`, `subject`, `description`, `callback_url`. Body:
 ```json
-{"action":"{{action}}","case_number":"{{case_number}}","request":"{{request}}","comment":"{{comment}}","is_public":"{{is_public}}","status":"{{status}}","priority":"{{priority}}","subject":"{{subject}}","description":"{{description}}","callback_url":"{{callback_url}}","conversation_id":"{{conversation.id}}"}
+{"action":"{{action}}","case_number":"{{case_number}}","request":"{{request}}","comment":"{{comment}}","is_public":"{{is_public}}","status":"{{status}}","priority":"{{priority}}","subject":"{{subject}}","description":"{{description}}","callback_url":"{{callback_url}}","conversation_id":"{{conversation.id}}","requestor_email":"{{email}}"}
 ```
+`requestor_email` is the customer's verified email attribute, not a data input. Their Fin prompt: if the response has `status: login_required`, nothing was done; ask whether to connect MeshMesh and give the `login_url` only on yes.
 A required input that the Procedure does not supply stops Fin from calling the connector at all: when `callback_url` was still required, Fin reported a technical problem and the bridge log showed no request. Keep every input except `request` and `case_number` optional.
 
 **Case request status connector.** Input: optional `request_id` (only if the customer quotes one) and the customer's email from their email attribute. Body:
@@ -350,6 +388,12 @@ A required input that the Procedure does not supply stops Fin from calling the c
 {"request_id":"{{request_id}}","conversation_id":"{{conversation.id}}","requestor_email":"{{email}}"}
 ```
 Its Fin prompt: call it straight away for "how is my request going" or "what happened to it", never ask for a request ID, report the status and message as returned.
+
+**MeshMesh account connector.** Input: `action` (required, Fin decides: `status`, `connect` or `logout`). Body:
+```json
+{"action":"{{action}}","requestor_email":"{{email}}","conversation_id":"{{conversation.id}}"}
+```
+Its Fin prompt: tell the message in plain words, give a `login_url` as a link, and confirm a logout.
 
 **Case info connector.** Inputs: `case_number` (required, 8 digits) and the customer's email (from their email attribute, never asked). No body. Its Fin prompt: answer any question about a case only from the returned record, never invent values, translate field names into plain words, and say the case was not found under the customer's email when there is no record.
 
@@ -361,9 +405,9 @@ Channel **Web**; audience **Fin PoC tester**. Trigger: the customer wants to cha
 1. **No message at this point.** If the customer has not given a request, one short question: "Which case and what would you like to do?"
 2. **Collect only the case number and what they want, in their own words.** At most one short question if either is missing; no confirmation and no fixed list of options.
 3. **Choose the connector:** the recipe connector if the customer says to use the recipe; otherwise the direct connector.
-4. **Call it** with `request` set to the customer's words and `case_number`; `action` and the other inputs only when obvious. Send **one** message: the request ID from the response, and that they can ask about the case or the request any time.
+4. **Call it** with `request` set to the customer's words and `case_number`; `action` and the other inputs only when obvious. Send **one** message: the request ID from the response, and that they can ask about the case or the request any time. If the response is `login_required`, send no request ID; ask "To make changes, your MeshMesh account needs to be connected. Do you want to connect it now?"
 5. **Wait for reply** (7 days).
-6. **Handle each reply:** "how is my request going" goes to **Case request status**; a question about a case goes to **Case info** with the 8-digit case number; a new change goes back to step 3. Show only values returned and never invent any.
+6. **Handle each reply:** after the connect question, "yes" gets the `login_url` as a link (the request then runs by itself) and "no" gets "nothing was changed"; disconnect, log out or sign out of MeshMesh goes to **MeshMesh account** with `logout`, "am I connected" with `status`, "connect me" with `connect`; "how is my request going" goes to **Case request status**; a question about a case goes to **Case info** with the 8-digit case number; a new change goes back to step 3. Show only values returned and never invent any.
 
 The Procedure's own **Guidance & reasoning** section forbids closing questions ("Is there anything else I can help you with") and opening filler ("Let me look into that for you"); see section 6.4 for why they can still appear.
 
@@ -397,7 +441,9 @@ flowchart TD
 **What protects the bridge**
 - POSTs need the correct bearer token (compared in constant time).
 - Secrets are in AWS Secrets Manager and in `.env` on the server, never in code or git; `data/` and `.env` are ignored.
-- `/oauth/*` is localhost only.
+- A change runs only in the MeshMesh account whose email equals the requester's verified Fin email; a sign-in with any other MeshMesh account is refused and its tokens revoked.
+- Sign-in links are single use and expire after 15 minutes; the callback checks `state` and PKCE.
+- Per-user MeshMesh tokens are never logged (the log carries a short hash, not the email) and are revoked on logout.
 - The server's port is reachable only from CloudFront.
 - The bridge holds no Salesforce credentials.
 
@@ -419,23 +465,22 @@ If this goes beyond a PoC, add an ownership check to the change path (the reques
 
 | File | What it does |
 |---|---|
-| `bridge.py` | HTTP server (IPv4 and IPv6): `/health`, `/oauth/*`, `POST /case/direct`, `/case/recipe`, `/case/status`. Bearer check, background job per request, completion message, optional webhook. |
-| `meshmesh.py` | MeshMesh OAuth with PKCE, the MCP calls, `DIRECT_PROMPT` and `RECIPE_PROMPT`, and `run_agent` (start, poll, parse the `RESULT:` line). |
+| `bridge.py` | HTTP server (IPv4 and IPv6): `/health`, `/meshmesh/connect`, `/oauth/callback`, `POST /case/direct`, `/case/recipe`, `/case/status`, `/meshmesh/account`. Bearer check, login_required with a held request, background job per request, completion message, optional webhook. |
+| `meshmesh.py` | Per-user MeshMesh OAuth with PKCE (sign-in links, email match, refresh, revoke), per-user MCP sessions, the user's connection and recipe, `DIRECT_PROMPT` and `RECIPE_PROMPT`, and `run_agent` (start, poll, parse the `RESULT:` line). |
 | `jobs.py` | The job registry: `jobs.json` with state, requester, conversation, request text, message and timestamps; lookups by request ID, case number and conversation. |
-| `intercom.py` | The completion message wording and the Intercom reply call. |
-| `recipe.md` | The case-management recipe published to MeshMesh. |
-| `setup_recipe.py` | Creates or updates the recipe in MeshMesh from `recipe.md`. |
+| `intercom.py` | The completion message wording and the Intercom reply call (also used for the sign-in messages). |
+| `recipe.md` | The case-management recipe, copied into each user's MeshMesh account on first use. |
 | `config.py` | Reads `.env`; the JSON-lines event log. |
-| `deploy.env` | Non-secret settings added to the server's `.env` at deploy time (the sender admin ID). |
+| `deploy.env` | Non-secret settings added to the server's `.env` at deploy time (the sender admin ID, the public address, the connection name). |
 | `scripts/deploy-aws.sh` | Packages the code, uploads it to S3, and refreshes the server through Systems Manager. |
 | `scripts/add-intercom-secret.sh` | Copies the Intercom token and admin ID into the AWS secret (you run it yourself). |
-| `tests/test_status_and_info.py` | Offline tests (no network). |
+| `tests/` | Offline tests (no network): job registry, status, completion message, and per-user sign-in. |
 | `.env.example` | Settings template. |
 | `docs/` | This guide. |
 
-Written at run time and not committed: `.env`, `data/meshmesh-oauth.json`, `data/recipe.json` (the recipe ID), `data/jobs.json`, `data/events.log`.
+Written at run time and not committed: `.env`, `data/meshmesh-users.json` (per-user tokens, connection and recipe IDs), `data/meshmesh-client.json` (the registered OAuth client), `data/jobs.json`, `data/events.log`.
 
-**Event log** (`data/events.log`, one JSON object per line): `case_request`, `agent_started`, `agent_status` (the agent's progress messages), `case_done` (way, status, message), `intercom_notify` (`sent (200)`, `failed (...)` or `skipped: ...`), `case_status`, and `webhook` or `webhook_failed` when a `callback_url` was sent. Case-detail lookups do not appear here, because they go from Fin to Salesforce directly.
+**Event log** (`data/events.log`, one JSON object per line): `login_required`, `meshmesh_connected`, `meshmesh_logout` (with a short user hash, never the email), `case_request`, `agent_started`, `agent_status` (the agent's progress messages), `case_done` (way, status, message), `intercom_notify` (`sent (200)`, `failed (...)` or `skipped: ...`), `case_status`, and `webhook` or `webhook_failed` when a `callback_url` was sent. Case-detail lookups do not appear here, because they go from Fin to Salesforce directly.
 
 ---
 
@@ -446,8 +491,9 @@ Written at run time and not committed: `.env`, `data/meshmesh-oauth.json`, `data
 | Variable | Default | Meaning |
 |---|---|---|
 | `FIN_BEARER_TOKEN` | none (required) | The bearer token Fin's connectors send. The bridge refuses to start without it. |
-| `MESHMESH_CONNECTION_ID` | none (required) | The MeshMesh connection of the Salesforce org (the `id` from `list_connections`). It must belong to the MeshMesh account the bridge is signed in with. |
-| `PORT` | `8788` | Listening port. Changing it changes the OAuth redirect URL, so register again. |
+| `PUBLIC_BASE_URL` | `http://localhost:<PORT>` | The bridge's public address (on AWS the CloudFront address). Sign-in links and the OAuth redirect use it; changing it registers a new OAuth client. |
+| `SF_CONNECTION_NAMES` | none | When a user has several ready Salesforce connections in MeshMesh, the one with one of these names (comma separated) is used. |
+| `PORT` | `8788` | Listening port. |
 | `MESHMESH_MCP_URL` | `https://gateway.meshmesh.io/mcp` | The MCP endpoint. |
 | `POLL_SECONDS` | `6` | Status poll interval. |
 | `MAX_RUN_MINUTES` | `10` | Longest a job may run. |
@@ -457,31 +503,30 @@ Written at run time and not committed: `.env`, `data/meshmesh-oauth.json`, `data
 | `INTERCOM_REPLY_TYPE` | `comment` | `comment` is customer-visible, `note` is internal only. |
 | `INTERCOM_API_BASE` | `https://api.intercom.io` | API base URL. |
 
-`/health` reports `notify_ready` (completion messages configured).
+`/health` reports `meshmesh_users` (how many users are signed in) and `notify_ready` (completion messages configured).
 
 ---
 
 ## 14. Setup and deployment
 
-**Prerequisites:** Python 3.10 or newer (3.11 on the server); a MeshMesh workspace with the Salesforce org connected (MeshMesh Studio); an Intercom workspace with Fin, Procedures and Data connectors, and a Salesforce OAuth authentication token for the org (for Case info); an AWS account (for hosting) or `cloudflared` (for a local test).
+**Prerequisites:** Python 3.10 or newer (3.11 on the server); for each Fin user, a MeshMesh account with the same email and a Salesforce connection to the org (MeshMesh Studio); an Intercom workspace with Fin, Procedures and Data connectors, and a Salesforce OAuth authentication token for the org (for Case info); an AWS account (for hosting) or `cloudflared` (for a local test).
 
 ### 14.1 Run locally
-1. Copy `.env.example` to `.env`; set `FIN_BEARER_TOKEN` and `MESHMESH_CONNECTION_ID`.
-2. `python bridge.py`. `GET /health` answers `{"ok": true, "meshmesh_authorised": false, ...}`.
-3. Open `http://localhost:8788/oauth/start` and click Allow, signed in to the MeshMesh account that owns the connection. `meshmesh_authorised` becomes `true`.
-4. `python setup_recipe.py` (recipe way only).
-5. For Fin to reach it, expose it (`cloudflared tunnel --no-autoupdate --protocol http2 --url http://localhost:8788`) and put the address in the bridge connectors. A quick tunnel address changes on every restart.
+1. Copy `.env.example` to `.env`; set `FIN_BEARER_TOKEN`.
+2. `python bridge.py`. `GET /health` answers `{"ok": true, "meshmesh_users": 0, ...}`.
+3. Send a change request with a `requestor_email`; it answers `login_required` with a link. Open it, sign in to the MeshMesh account of that email, and the held request runs. `meshmesh_users` becomes `1`.
+4. For Fin to reach it, expose it (`cloudflared tunnel --no-autoupdate --protocol http2 --url http://localhost:8788`) and put the address in the bridge connectors. A quick tunnel address changes on every restart.
 
 On macOS with a Python.org install, run with `SSL_CERT_FILE=/etc/ssl/cert.pem` if you see certificate errors.
 
 ### 14.2 Host on AWS
 One-time setup (an admin with the right AWS role does these; names are examples):
-1. **Secret.** Create `fin-case-bridge/env` in Secrets Manager with `FIN_BEARER_TOKEN`, `MESHMESH_CONNECTION_ID`, `PORT`.
+1. **Secret.** Create `fin-case-bridge/env` in Secrets Manager with `FIN_BEARER_TOKEN`, `PORT`.
 2. **Bucket.** A private S3 bucket for the code package.
 3. **Role.** An EC2 role with the Systems Manager managed policy plus read access to that bucket and that secret.
 4. **Instance.** Amazon Linux 2023, `t3.micro`, the role attached, an encrypted disk, IMDSv2 required, and a security group allowing port 8788 only from the CloudFront prefix list (`com.amazonaws.global.cloudfront.origin-facing`). Bootstrap it with a user-data script that installs Python 3.11, fetches the package, writes `.env` from the secret and enables the `systemd` unit.
 5. **Fixed IP and address.** Attach an Elastic IP; create a CloudFront distribution whose origin is the instance's public DNS name on HTTP 8788 (origin timeout 60 seconds, HTTPS only for viewers, caching disabled, all headers forwarded).
-6. **MeshMesh sign-in.** Run the local steps 2 to 3 above on a workstation, then copy `data/meshmesh-oauth.json` to `/opt/fin-case-bridge/data/` on the server (through a short-lived private S3 object; delete it afterwards and delete the local copy) and run `python setup_recipe.py` on the server.
+6. **Public address.** Put the CloudFront address in `deploy.env` as `PUBLIC_BASE_URL`. Nothing else is needed for MeshMesh: each user signs in from the chat.
 7. **Completion messages.** Run `scripts/add-intercom-secret.sh` in a normal terminal (it handles a token).
 8. **Exemption.** Ask the AWS account owners to exempt the instance from automatic stop policies (Cloud Custodian).
 
@@ -490,20 +535,21 @@ One-time setup (an admin with the right AWS role does these; names are examples)
 export DEPLOY_BUCKET=<your bucket> INSTANCE_ID=<your instance id> AWS_PROFILE=<profile> AWS_REGION=<region>
 scripts/deploy-aws.sh
 ```
-The script packages the working tree (without `data/`, `.env`, `tests/`), uploads it, and through Systems Manager unpacks it on the instance, rewrites `.env` from Secrets Manager plus `deploy.env`, restarts the service and prints `/health`. It does not delete files that were removed from the repo; remove those on the server by hand. After changing `recipe.md`, also run `setup_recipe.py` on the server.
+The script packages the working tree (without `data/`, `.env`, `tests/`), uploads it, and through Systems Manager unpacks it on the instance, rewrites `.env` from Secrets Manager plus `deploy.env`, restarts the service and prints `/health`. It does not delete files that were removed from the repo; remove those on the server by hand. After changing `recipe.md`, each user's recipe is rewritten on their next recipe request.
 
 ---
 
 ## 15. Testing
 
-**Offline** (no network): `python3 -m unittest discover -s tests`. The 9 tests cover the job registry and restart behaviour, request lookup by ID, case number and conversation, the request text kept on a job, the generic prompt and the `request` field reaching the agent's task, the completion message wording (generic and older form) and the exact call made to Intercom.
+**Offline** (no network): `python3 -m unittest discover -s tests`. The 17 tests cover per-user sign-in (users kept apart, the link and the held request, single-use and expiring links, another MeshMesh account refused and revoked, logout revoking both tokens, the connection choice, the recipe created once and rewritten on change), the job registry and restart behaviour, request lookup by ID, case number and conversation, the request text kept on a job, the generic prompt and the `request` field reaching the agent's task, the completion message wording (generic and older form) and the exact call made to Intercom.
 
 **On its own, without Fin** (a real request; use a throwaway case):
 ```bash
 H='Authorization: Bearer <token>'; C='Content-Type: application/json'; U=https://<address>
-curl -s -X POST $U/case/direct -H "$H" -H "$C" -d '{"case_number":"00001044","request":"Set the product to GC5060 and mark SLA violation as Yes","conversation_id":"test-1"}'
-# 202 with a request_id; about a minute later:
+curl -s -X POST $U/case/direct -H "$H" -H "$C" -d '{"case_number":"00001044","request":"Set the product to GC5060 and mark SLA violation as Yes","requestor_email":"<your MeshMesh email>","conversation_id":"test-1"}'
+# first time: login_required with a login_url; open it and sign in, the request then runs. Afterwards: 202 with a request_id. About a minute later:
 curl -s -X POST $U/case/status -H "$H" -H "$C" -d '{"conversation_id":"test-1"}'
+curl -s -X POST $U/meshmesh/account -H "$H" -H "$C" -d '{"requestor_email":"<your MeshMesh email>","action":"logout"}'
 ```
 
 **Results seen on AWS** (throwaway case 00001044, restored afterwards):
@@ -514,6 +560,9 @@ curl -s -X POST $U/case/status -H "$H" -H "$C" -d '{"conversation_id":"test-1"}'
 | "Change the product to GC9999" | refused, nothing changed, valid values listed |
 | Recipe way: "Set the engineering req number to ENG-42 and the priority to High" | both changed |
 | Older form `action=comment` | still works |
+| Change for a user who is not signed in | `login_required` with a link; after sign-in the held request ran in that user's account (Engineering Req Number set, then cleared by a second request that ran straight away) |
+| Another email asking for that request's status | "I could not find that request." |
+| Logout | tokens forgotten; MeshMesh refuses the old refresh token (`400 invalid_grant`); the next change asks to connect again |
 
 **Case info live tests in Fin:** case 00001045 with its contact's email returns 1 record (owner, contact, account, status, priority, all custom fields); the same case with another email returns 0 records.
 
@@ -541,11 +590,12 @@ On the server, read the log through Systems Manager: `grep case_ /opt/fin-case-b
 | Fin says it could not start the request and the bridge log shows no `case_request` | A required connector input the Procedure does not supply, or the connector points at a wrong address | Keep only `request` and `case_number` required; check the connector URL and token; run its live test |
 | The bridge does not answer at all; CloudFront returns errors | The instance was stopped (for example by Cloud Custodian) | Start the instance (`aws ec2 start-instances`); the Elastic IP keeps the address; ask for an exemption |
 | Connector test returns 401 | Token missing, wrong or no `Bearer ` prefix | Re-check the saved credential |
-| `/health` shows `meshmesh_authorised: false` | No MeshMesh sign-in yet, or the tokens were lost | Redo the sign-in (14.2 step 6) |
-| Job fails with "Connection not found or you do not have access" | `MESHMESH_CONNECTION_ID` belongs to a different MeshMesh account than the one signed in | Sign in with the account that owns the connection; check with `list_connections` |
+| A change answers `login_required` every time | The user never finished sign-in, logged out, or their refresh was refused | Open the link from the chat and sign in; the link expires after 15 minutes, ask Fin to connect again for a new one |
+| Sign-in refused: "you signed in as X, but this chat belongs to Y" | The MeshMesh account's email is not the Fin user's email | Sign in with the MeshMesh account of the Fin email (same email only, by design) |
+| "Your MeshMesh Studio has no ready Salesforce connection" | The user has no enabled Salesforce connection with credentials, or several | Add or fix it in MeshMesh Studio; with several, set `SF_CONNECTION_NAMES` |
+| The sign-in page shows a redirect error | `PUBLIC_BASE_URL` is not the address the browser uses | Set it to the CloudFront address and redeploy (a new OAuth client is registered) |
 | Job fails with "Sandbox not available - please try again" | MeshMesh is busy (seen when two requests start at the same moment) | Send the request again; the bridge does not retry |
 | Job fails listing valid values | The customer asked for a picklist value that does not exist | Expected; the customer picks one of the listed values |
-| Result `The recipe is not created yet` | `data/recipe.json` is missing | Run `python setup_recipe.py` (recipe way only) |
 | Agent reports "org isn't attached" and the change fails | The agent used `sf data update record`, which the sandbox blocks | The prompt and recipe say to use `sf api request rest`; keep that |
 | Case info answers "not found under your email" | The signed-in email does not match the case contact, the case has no contact email, or the case number was not padded to 8 digits | Use a case whose contact is that email; check the connector prompt pads the number |
 | Case info call fails with 401 | The Intercom Salesforce token has expired or was revoked | Reauthenticate the token in Intercom (Settings, Authentication tokens) |
@@ -565,7 +615,9 @@ On the server, read the log through Systems Manager: `grep case_ /opt/fin-case-b
 - **No retry.** If MeshMesh is busy or the connection is not ready, the job fails with the error text.
 - **Automatic stops.** The account's stop policy can take the bridge down until someone starts the instance.
 - **Result is pushed once.** If the completion message cannot be posted, it is only logged; the customer can still ask for the status. The optional webhook has no fallback either.
-- **Change ownership.** See section 11: any caller of the Procedure can change any field on any Case by number.
+- **Change ownership.** See section 11: any caller of the Procedure can change any field on any Case by number (within what their own MeshMesh connection may do).
+- **Sign-in needs a click.** MeshMesh sign-in cannot be done for the user; it is one link and one browser sign-in, then automatic until logout.
+- **Held requests live in memory.** A request waiting for sign-in is lost if the bridge restarts before the user signs in; the user sends it again.
 - **Agent understanding.** Which fields change depends on the agent mapping the customer's words to fields; it reports old and new values every time, and fails rather than guessing on unknown fields or values.
 - **Fin's own wording.** Opening and closing lines such as "Let me look into that for you." and "Anything else I can help you with?" come from Fin, and the instructions written to suppress them are not guaranteed to work. The bot name on the completion message is Fin only because it is posted as the workspace's Fin admin.
 - **Case info depends on one Salesforce user** (the one behind the Intercom token); its access bounds what customers can read. All returned fields reach Fin unless hidden in the connector.
