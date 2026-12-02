@@ -353,7 +353,7 @@ All `POST` endpoints need `Authorization: Bearer <FIN_BEARER_TOKEN>` and a JSON 
 | `POST /meshmesh/account` | The requester's own MeshMesh account: `action` = `status` (default), `connect` or `logout` | `{ok, connected, message}`, plus `login_url` for `connect` when not signed in |
 | `POST /case/status` | Report on a request | `{ok, request_id, status, action, case_number, request, message, started_at, finished_at}`, or `{ok: false, status: "unknown", message: "I could not find that request."}` |
 
-**Fields of `/case/direct` and `/case/recipe`:** `case_number`, `request` (the customer's own words), `conversation_id` (for the completion message and request lookup), `requestor_email` (**required**: the MeshMesh account the change runs in, and the requester of the job), and optionally `callback_url` (webhook), and the older-form fields `action`, `comment`, `is_public`, `status`, `priority`, `subject`, `description`, `fields`.
+**Fields of `/case/direct` and `/case/recipe`:** `case_number`, `request` (the customer's own words), `conversation_id` (for the completion message and request lookup), `requestor_email` (**required**: the MeshMesh account the change runs in, and the requester of the job), and optionally `callback_url` (webhook), and the older-form fields `action`, `comment`, `is_public`, `status`, `priority`, `subject`, `description`, `fields`. Fin sends only `case_number`, `request`, `conversation_id` and `requestor_email`; the optional fields remain for direct API callers.
 
 **Fields of `/case/status`:** `request_id`, `conversation_id`, `case_number`, `requestor_email`. Lookup order: the request ID if given; otherwise the latest request from the conversation; otherwise the latest request for the case number.
 
@@ -376,12 +376,15 @@ All `POST` endpoints need `Authorization: Bearer <FIN_BEARER_TOKEN>` and a JSON 
 | `MeshMesh account (Case Bridge PoC)` | `POST https://<address>/meshmesh/account` | MeshMesh PoC Bridge (bearer) | check, connect or disconnect the customer's own MeshMesh account |
 | `Case info (Case Bridge PoC)` | `GET https://<my-domain>.my.salesforce.com/services/data/v68.0/query?q=<query in 6.1>` | Salesforce - Production - 00DgL00000ZnN5mUAF (OAuth) | any detail of a case, read-only |
 
-**Action connectors.** Inputs (text): `request` (**required**; the customer's request in their own words, including field names and new values), `case_number` (required), and optional `action`, `comment`, `is_public`, `status`, `priority`, `subject`, `description`, `callback_url`. Body:
+**Action connectors.** Two inputs, both text and required: `case_number` (digits only) and `request` (what the customer wants changed, in their own words, including field names and new values, for example "set product to GC5060 and SLA violation to Yes", "add a comment …" or "close the case"). Body:
 ```json
-{"action":"{{action}}","case_number":"{{case_number}}","request":"{{request}}","comment":"{{comment}}","is_public":"{{is_public}}","status":"{{status}}","priority":"{{priority}}","subject":"{{subject}}","description":"{{description}}","callback_url":"{{callback_url}}","conversation_id":"{{conversation.id}}","requestor_email":"{{email}}"}
+{"case_number":"{{case_number}}","conversation_id":"{{conversation.id}}","request":"{{request}}","requestor_email":"{{email}}"}
 ```
-`requestor_email` is the customer's verified email attribute, not a data input. Their Fin prompt: if the response has `status: login_required`, nothing was done; ask whether to connect MeshMesh and give the `login_url` only on yes.
-A required input that the Procedure does not supply stops Fin from calling the connector at all: when `callback_url` was still required, Fin reported a technical problem and the bridge log showed no request. Keep every input except `request` and `case_number` optional.
+`conversation_id` and `requestor_email` are filled automatically (the conversation and the customer's verified email attribute); they are not data inputs, so Fin never asks for them. Response fields Fin uses: `accepted`, `request_id`, `message`, `status`, `connected`, `login_url`. Their Fin prompt: if the response has `status: login_required`, nothing was done; ask whether to connect MeshMesh and give the `login_url` only on yes.
+
+Until December 2026 both connectors also had the older-form inputs `action`, `comment`, `is_public`, `status`, `priority`, `subject`, `description` and `callback_url`. They were removed because `request` already carries everything the MeshMesh agent needs (it maps the customer's words to fields, comments, closing and reopening, and keeps a comment private unless the customer asks for a visible one), and Fin never filled `callback_url`. The bridge still accepts those fields from direct API callers.
+
+Do not add a required input that the Procedure does not supply: Fin then refuses to call the connector at all (once, with `callback_url` required, Fin reported a technical problem and the bridge log showed no request).
 
 **Case request status connector.** Input: optional `request_id` (only if the customer quotes one) and the customer's email from their email attribute. Body:
 ```json
@@ -405,9 +408,14 @@ Channel **Web**; audience **Fin PoC tester**. Trigger: the customer wants to cha
 1. **No message at this point.** If the customer has not given a request, one short question: "Which case and what would you like to do?"
 2. **Collect only the case number and what they want, in their own words.** At most one short question if either is missing; no confirmation and no fixed list of options.
 3. **Choose the connector:** the recipe connector if the customer says to use the recipe; otherwise the direct connector.
-4. **Call it** with `request` set to the customer's words and `case_number`; `action` and the other inputs only when obvious. Send **one** message: the request ID from the response, and that they can ask about the case or the request any time. If the response is `login_required`, send no request ID; ask "To make changes, your MeshMesh account needs to be connected. Do you want to connect it now?"
+4. **Call it** with `request` set to the customer's words (including field names and new values) and `case_number`. Send **one** message: the request ID from the response, and that they can ask about the case or the request any time. If the response is `login_required`, send no request ID; ask "To make changes, your MeshMesh account needs to be connected. Do you want to connect it now?"
 5. **Wait for reply** (7 days).
 6. **Handle each reply:** after the connect question, "yes" gets the `login_url` as a link (the request then runs by itself) and "no" gets "nothing was changed"; disconnect, log out or sign out of MeshMesh goes to **MeshMesh account** with `logout`, "am I connected" with `status`, "connect me" with `connect`; "how is my request going" goes to **Case request status**; a question about a case goes to **Case info** with the 8-digit case number; a new change goes back to step 3. Show only values returned and never invent any.
+7. **Wait for reply** (7 days), then the same handling as step 6 for every further message, sending no closing question; the procedure ends only when the customer clearly says they are done.
+
+In Intercom each step is written as short bullet points, one rule per kind of message. The audience **Fin PoC tester** is "Email is affinity.tester@example.com **or** Email is <each further tester's email>"; a user outside it gets Fin's generic answers instead of this procedure, so add each new tester's email there (Settings > Data > Audiences).
+
+A new Experience site user for testing also needs the permission set **Intercom Messenger Access**: without it the site's `IntercomUserController` returns a server error, the Messenger never gets `intercom_user_jwt`, and the chat stays empty or keeps the previous user's identity.
 
 The Procedure's own **Guidance & reasoning** section forbids closing questions ("Is there anything else I can help you with") and opening filler ("Let me look into that for you"); see section 6.4 for why they can still appear.
 
