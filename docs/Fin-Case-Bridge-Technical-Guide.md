@@ -247,7 +247,7 @@ or "…could not be completed. *reason*". A request sent in the older form (`act
 
 ### 6.4 Procedure behaviour to know
 
-- Fin's own habits can add lines the bridge did not write, such as an opening "Let me look into that for you." and a closing "Anything else I can help you with?". These come from Fin, not from the Procedure steps. The Procedure forbids them in its instructions and in its procedure-level guidance, but a model can still add them. Because the completion message arrives about a minute later, a closing question from Fin can appear **before** it.
+- Fin's own habits can add lines the bridge did not write, such as an opening "Let me look into that for you." and a closing "Anything else I can help you with?" or "Is that what you were looking for?" (seen after a MeshMesh account answer). These come from Fin, not from the Procedure steps. The Procedure forbids them in its instructions and in its procedure-level guidance, but a model can still add them. Because the completion message arrives about a minute later, a closing question from Fin can appear **before** it.
 - The "keep answering until done" behaviour is written as one Wait for reply step followed by one instruction (a Procedure cannot branch inside a branch). A new change request in the same chat is treated as a new request.
 
 ---
@@ -393,7 +393,7 @@ Its Fin prompt: call it straight away for "how is my request going" or "what hap
 ```json
 {"action":"{{action}}","requestor_email":"{{email}}","conversation_id":"{{conversation.id}}"}
 ```
-Its Fin prompt: tell the message in plain words, give a `login_url` as a link, and confirm a logout.
+Its Fin prompt: reply with the message from the response exactly as returned, in one short message; add a `login_url` as a link; no explanations, questions or offers of further help (an earlier, looser prompt let Fin reword a logout answer and add its own question).
 
 **Case info connector.** Inputs: `case_number` (required, 8 digits) and the customer's email (from their email attribute, never asked). No body. Its Fin prompt: answer any question about a case only from the returned record, never invent values, translate field names into plain words, and say the case was not found under the customer's email when there is no record.
 
@@ -576,6 +576,13 @@ curl -s -X POST $U/meshmesh/account -H "$H" -H "$C" -d '{"requestor_email":"<you
 | `What happened to my request?` | The result, or "still running", with no request ID asked |
 | wait about a minute | "Your request on case 00001044 has been completed. …" as Fin, with old and new values |
 | `Add a private comment to case 00001044: test` | A new request ID |
+| A change while the customer's MeshMesh account is not connected | "To make changes, your MeshMesh account needs to be connected. Do you want to connect it now?" and no request ID |
+| `Yes` | The sign-in link, and that the request will run by itself once signed in |
+| Open the link and sign in with a MeshMesh account of another email | Refused; the chat says "MeshMesh was not connected: you signed in as X, but this chat belongs to Y." (tested) |
+| Open the link and sign in with the MeshMesh account of the same email | "Your MeshMesh account is connected. Your request on case … is now running (Request ID …)", then the completion message (tested through the API) |
+| `Is my MeshMesh account connected?` / `Disconnect my MeshMesh account` | The bridge's message as returned, for example "Your MeshMesh account has been disconnected and its sign-in revoked." |
+
+If the browser is already signed in to MeshMesh, the link connects at once with no sign-in page: one click.
 
 Check changes in Salesforce and in `data/events.log` (`case_request`, `agent_status`, `case_done`, `intercom_notify`, `case_status`).
 
