@@ -1,6 +1,6 @@
 # Fin Case Bridge
 
-A small Python bridge (standard library only) that lets Intercom Fin carry out any data change a customer asks for on one Salesforce Case through MeshMesh, and tells the customer in the chat when the request has finished. Every change runs in **the requesting user's own MeshMesh account**: a user who is not signed in gets a sign-in link in the chat, and their request runs by itself once they have signed in. Hosted on AWS (one EC2 instance behind CloudFront). No validation, policy or duplicate checks on changes, by design. Case details are read by Fin straight from Salesforce (its own data connector), not through this bridge.
+A small Python bridge (standard library only) that lets Intercom Fin carry out any data change a customer asks for on one Salesforce Case through MeshMesh, and tells the customer in the chat when the request has finished. Every change runs in **the requesting user's own MeshMesh account**: a user who is not signed in gets a sign-in link in the chat, and their request runs by itself once they have signed in. Hosted on AWS (one EC2 instance behind CloudFront). No validation, policy or duplicate checks on changes, by design. Fin does not look up case details: it only starts changes and reports their status.
 
 | Endpoint | Purpose |
 |---|---|

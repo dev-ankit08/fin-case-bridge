@@ -1,6 +1,6 @@
 # Fin Case Bridge: Technical Guide
 
-How a customer chatting with Intercom Fin can ask for any data change on an existing Salesforce Case in their own words, ask about any detail of a case, and be told when a request has finished. Every change is made by a MeshMesh agent **in the customer's own MeshMesh account**; case details are read by Fin straight from Salesforce. This guide describes the system as it is built and tested today.
+How a customer chatting with Intercom Fin can ask for any data change on an existing Salesforce Case in their own words, ask how it is going, and be told when it has finished. Every change is made by a MeshMesh agent **in the customer's own MeshMesh account**. This guide describes the system as it is built and tested today.
 
 ## Contents
 1. [What it is](#1-what-it-is)
@@ -8,7 +8,7 @@ How a customer chatting with Intercom Fin can ask for any data change on an exis
 3. [Hosting on AWS](#3-hosting-on-aws)
 4. [How a request flows](#4-how-a-request-flows)
 5. [The two ways: direct and recipe](#5-the-two-ways-direct-and-recipe)
-6. [Not blocking the customer: status, case details and the completion message](#6-not-blocking-the-customer-status-case-details-and-the-completion-message)
+6. [Not blocking the customer: status and the completion message](#6-not-blocking-the-customer-status-and-the-completion-message)
 7. [How the bridge talks to MeshMesh](#7-how-the-bridge-talks-to-meshmesh)
 8. [The prompt, the recipe and the result sentences](#8-the-prompt-the-recipe-and-the-result-sentences)
 9. [API reference](#9-api-reference)
@@ -25,14 +25,13 @@ How a customer chatting with Intercom Fin can ask for any data change on an exis
 
 ## 1. What it is
 
-A customer on the Salesforce Experience site types something like *"Set the product of case 1044 to GC3040 and mark SLA violation as Yes"*. A Fin Procedure collects the case number and the request, calls the **Case Bridge**, and the bridge starts a **MeshMesh agent** that makes the change in the Salesforce org. The customer is **not blocked while it runs**: Fin answers other questions about cases straight from Salesforce, and when the job finishes the bridge posts the result into the same conversation as Fin: *"Your request on case 00001044 has been completed. Case 00001044 has been updated: Product from (empty) to 'GC3040', SLA Violation from (empty) to 'Yes'."*
+A customer on the Salesforce Experience site types something like *"Set the product of case 1044 to GC3040 and mark SLA violation as Yes"*. A Fin Procedure collects the case number and the request, calls the **Case Bridge**, and the bridge starts a **MeshMesh agent** that makes the change in the Salesforce org. The customer is **not blocked while it runs**: they can ask how the request is going or ask for another change, and when the job finishes the bridge posts the result into the same conversation as Fin: *"Your request on case 00001044 has been completed. Case 00001044 has been updated: Product from (empty) to 'GC3040', SLA Violation from (empty) to 'Yes'."*
 
 **What a customer can do**
 
 | Need | How it is served |
 |---|---|
 | Any data change on one Case: any standard or custom field, a comment, close or reopen | A MeshMesh agent makes the change (`POST /case/direct` or `/case/recipe` on the bridge) |
-| Ask about any detail of a case (status, priority, owner, dates, contact, account, any custom field, latest public updates) | Fin's **Case info** connector reads Salesforce directly (no bridge) |
 | Ask how their request is going | Fin's **Case request status** connector, answered by the bridge from its job record, no request ID needed |
 | Learn that a request has finished | The bridge posts into the Fin conversation when the job ends |
 | Connect, check or disconnect their own MeshMesh account | Fin's **MeshMesh account** connector; a first change request asks to connect and gives a sign-in link (section 7) |
@@ -44,7 +43,7 @@ A customer on the Salesforce Experience site types something like *"Set the prod
 | **Direct** | a plain prompt, no recipe |
 | **Recipe** | the same task, with the case-management **recipe** (a stored runbook) attached |
 
-**Deliberately minimal.** There is no policy file, duplicate check, ownership check or approval step on changes: whatever the customer asks for on a Case is what the agent is asked to do, limited to that one Case. On the read side, Salesforce returns a case only when the customer's email matches the case contact (section 11). The bridge is about 740 lines of Python using only the standard library.
+**Deliberately minimal.** There is no policy file, duplicate check, ownership check or approval step on changes: whatever the customer asks for on a Case is what the agent is asked to do, limited to that one Case. The bridge is about 740 lines of Python using only the standard library.
 
 This is a separate project from the Fin to MeshMesh *configuration* bridge (`fin-meshmesh-poc`). The two share nothing in code and can run side by side.
 
@@ -55,9 +54,8 @@ This is a separate project from the Fin to MeshMesh *configuration* bridge (`fin
 ```mermaid
 flowchart LR
   C["Customer"] -->|"chat"| S["Experience site<br/>Messenger with signed JWT"]
-  S --> F["Intercom Fin<br/>Case Assistant procedure<br/>5 data connectors"]
+  S --> F["Intercom Fin<br/>Case Assistant procedure<br/>4 data connectors"]
   F -->|"POST /case/direct, /case/recipe, /case/status,<br/>/meshmesh/account, Bearer token"| B
-  F -->|"Case info: GET query API<br/>Salesforce OAuth token"| SF
   subgraph BR["Case Bridge (Python, port 8788)"]
     B["bridge.py<br/>HTTP server"] --> J["case_job thread<br/>meshmesh.py"]
     B --> R[("jobs.json<br/>job registry")]
@@ -79,13 +77,12 @@ flowchart LR
 |---|---|---|
 | Customer to site | Intercom Messenger on the Case page | Signed JWT with the user's identity (section 11) |
 | Fin to bridge | Intercom **Data connectors**, HTTP POST with JSON | `Authorization: Bearer <FIN_BEARER_TOKEN>` |
-| Fin to Salesforce (case details) | Intercom **Data connector**, HTTP GET to the REST query API | The Intercom OAuth token "Salesforce - Production - 00DgL00000ZnN5mUAF" (scope `api refresh_token`), refreshed by Intercom |
 | Bridge to MeshMesh | MeshMesh MCP server `https://gateway.meshmesh.io/mcp` (JSON-RPC over HTTPS) | OAuth 2.0 with PKCE, **one sign-in per Fin user** (their own MeshMesh account, same email), tokens refresh automatically, revoked on logout |
 | MeshMesh to Salesforce | Each user's own MeshMesh **connection** to the org, made in MeshMesh Studio | Salesforce OAuth, that user's permissions |
 | Bridge to Fin (completion message) | Intercom REST API, `POST /conversations/{id}/reply` | Intercom access token, posted as the workspace's Fin admin |
 | Bridge to Fin (optional webhook) | Fin Procedure **Wait for webhook** URL in `callback_url` | The URL itself is the secret |
 
-The bridge itself never talks to Salesforce: it has no Salesforce credentials. Changes go through the MeshMesh agent; reads go from Fin to Salesforce directly.
+The bridge itself never talks to Salesforce: it has no Salesforce credentials. Changes go through the MeshMesh agent. Fin has no case lookup of its own (the earlier Case info connector was removed in December 2026).
 
 ---
 
@@ -189,7 +186,7 @@ The two ways exist so they can be compared on identical requests. In the Procedu
 
 ---
 
-## 6. Not blocking the customer: status, case details and the completion message
+## 6. Not blocking the customer: status and the completion message
 
 **The problem.** A job takes 40 to 60 seconds. If the Fin Procedure sat at a *Wait for webhook* step for that time, the conversation was effectively parked: Intercom's documentation does not say what the customer can do during that wait, and a community answer quoting Intercom support says the composer is disabled. Fin has no "run in the background" mode.
 
@@ -199,34 +196,17 @@ The two ways exist so they can be compared on identical requests. In the Procedu
 flowchart TD
   A["Fin starts the job<br/>POST /case/direct with request"] --> B["Fin: request ID message"]
   B --> W["Wait for reply<br/>conversation stays open"]
-  W -->|"customer asks about a case"| I["Case info connector<br/>GET Salesforce query API"]
   W -->|"customer asks how the request is going"| T["Case request status connector<br/>POST /case/status"]
   W -->|"customer asks for another change"| A
-  I --> R["Fin shows the answer"]
+  R["Fin shows the answer"]
   T --> R
   R --> W
   J["Job finishes in the bridge"] --> P["Bridge posts the result<br/>into the conversation as Fin"]
 ```
 
-### 6.1 Case details straight from Salesforce
+### 6.1 Case details (removed)
 
-The **Case info** connector calls Salesforce's REST query API directly, with one query that returns the whole case for the signed-in customer:
-
-```sql
-SELECT FIELDS(ALL), Owner.Name, Contact.Name, Account.Name,
-  (SELECT CommentBody, CreatedDate, CreatedBy.Name FROM CaseComments
-   WHERE IsPublished = true ORDER BY CreatedDate DESC LIMIT 3)
-FROM Case
-WHERE (ContactEmail = '{{email}}' OR Contact.Email = '{{email}}' OR SuppliedEmail = '{{email}}')
-  AND (CaseNumber = '{{case_number}}')
-LIMIT 1
-```
-
-- `FIELDS(ALL)` returns every standard and custom field, so new custom fields need no change. In this org that is 48 values, including `Product__c`, `SLAViolation__c`, `PotentialLiability__c`, `EngineeringReqNumber__c` and the four `finai__` fields. `FIELDS(ALL)` requires a `LIMIT` of at most 200; `LIMIT 1` satisfies it.
-- Only **public** case comments are returned, newest three.
-- The email clause sits outside the case-number parentheses, so text typed into the case number cannot widen the result beyond the customer's own cases. A wrong email returns 0 records.
-- The case number must be the 8-digit, zero-padded form (`1045` becomes `00001045`); Fin pads it, as its connector prompt says.
-- Fin receives API names for custom fields (for example `Product__c`) and its prompt tells it to say them in plain words.
+Until December 2026 a **Case info** connector let Fin read any case field straight from Salesforce's REST query API. It was removed because it is not needed: Fin no longer looks up case details. A question about a case's fields now gets one short clarifying question from the procedure; a question about the customer's own request still goes to **Case request status** (6.2), and every change still reports old and new values in its completion message (6.3).
 
 ### 6.2 Request status without an ID
 
@@ -374,7 +354,6 @@ All `POST` endpoints need `Authorization: Bearer <FIN_BEARER_TOKEN>` and a JSON 
 | `Case action - recipe (Case Bridge PoC)` | `POST https://<address>/case/recipe` | MeshMesh PoC Bridge (bearer) | the same, with the recipe; only when the customer asks for it |
 | `Case request status (Case Bridge PoC)` | `POST https://<address>/case/status` | MeshMesh PoC Bridge (bearer) | how the latest request in the conversation is going |
 | `MeshMesh account (Case Bridge PoC)` | `POST https://<address>/meshmesh/account` | MeshMesh PoC Bridge (bearer) | check, connect or disconnect the customer's own MeshMesh account |
-| `Case info (Case Bridge PoC)` | `GET https://<my-domain>.my.salesforce.com/services/data/v68.0/query?q=<query in 6.1>` | Salesforce - Production - 00DgL00000ZnN5mUAF (OAuth) | any detail of a case, read-only |
 
 **Action connectors.** Two inputs, both text and required: `case_number` (digits only) and `request` (what the customer wants changed, in their own words, including field names and new values, for example "set product to GC5060 and SLA violation to Yes", "add a comment …" or "close the case"). Body:
 ```json
@@ -398,9 +377,7 @@ Its Fin prompt: call it straight away for "how is my request going" or "what hap
 ```
 Its Fin prompt: reply with the message from the response exactly as returned, in one short message; add a `login_url` as a link; no explanations, questions or offers of further help (an earlier, looser prompt let Fin reword a logout answer and add its own question).
 
-**Case info connector.** Inputs: `case_number` (required, 8 digits) and the customer's email (from their email attribute, never asked). No body. Its Fin prompt: answer any question about a case only from the returned record, never invent values, translate field names into plain words, and say the case was not found under the customer's email when there is no record.
-
-To publish a connector change Intercom needs a passing live test. For the action connectors use a private comment on a throwaway case; for Case info use a case whose contact email is the test email.
+To publish a connector change Intercom needs a passing live test. For the action connectors use a private comment on a throwaway case.
 
 ### 10.2 Procedure `Case Assistant (Case Bridge PoC)`
 Channel **Web**; audience **Fin PoC tester**. Trigger: the customer wants to change data on one existing support case, identified by case number: any standard or custom field, a comment, closing or reopening. The steps:
@@ -410,7 +387,7 @@ Channel **Web**; audience **Fin PoC tester**. Trigger: the customer wants to cha
 3. **Choose the connector:** the recipe connector if the customer says to use the recipe; otherwise the direct connector.
 4. **Call it** with `request` set to the customer's words (including field names and new values) and `case_number`. Send **one** message: the request ID from the response, and that they can ask about the case or the request any time. If the response is `login_required`, send no request ID; ask "To make changes, your MeshMesh account needs to be connected. Do you want to connect it now?"
 5. **Wait for reply** (7 days).
-6. **Handle each reply:** after the connect question, "yes" gets the `login_url` as a link (the request then runs by itself) and "no" gets "nothing was changed"; disconnect, log out or sign out of MeshMesh goes to **MeshMesh account** with `logout`, "am I connected" with `status`, "connect me" with `connect`; "how is my request going" goes to **Case request status**; a question about a case goes to **Case info** with the 8-digit case number; a new change goes back to step 3. Show only values returned and never invent any.
+6. **Handle each reply:** after the connect question, "yes" gets the `login_url` as a link (the request then runs by itself) and "no" gets "nothing was changed"; disconnect, log out or sign out of MeshMesh goes to **MeshMesh account** with `logout`, "am I connected" with `status`, "connect me" with `connect`; "how is my request going" goes to **Case request status**; a new change goes back to step 3; anything unclear gets one short question. Show only values returned and never invent any.
 7. **Wait for reply** (7 days), then the same handling as step 6 for every further message, sending no closing question; the procedure ends only when the customer clearly says they are done.
 
 In Intercom each step is written as short bullet points, one rule per kind of message. The audience **Fin PoC tester** is "Email is affinity.tester@example.com **or** Email is <each further tester's email>"; a user outside it gets Fin's generic answers instead of this procedure, so add each new tester's email there (Settings > Data > Audiences).
@@ -435,15 +412,6 @@ To see it, open the site with `?topic=cases` in the URL after logging in.
 
 ## 11. Identity and security
 
-```mermaid
-flowchart TD
-  Q["Case info: GET query<br/>case_number + customer email"] --> T{"Salesforce OAuth token valid?"}
-  T -->|"no"| X1["Intercom refreshes the token<br/>or the call fails"]
-  T -->|"yes"| E{"Case with that number AND<br/>contact email = customer email?"}
-  E -->|"no"| X2["0 records<br/>Fin: not found under your email"]
-  E -->|"yes"| D["1 record: all fields,<br/>owner, contact, account,<br/>latest public comments"]
-```
-
 **What Intercom and Fin know.** On a page where the `intercomMessenger` component is present, a logged-in user's Messenger boots with a signed JWT (valid 8 hours) carrying `user_id`, `email`, `name` and `created_at`. Intercom treats the email as verified, and the connectors' `{{email}}` carries it.
 
 **What protects the bridge**
@@ -455,17 +423,10 @@ flowchart TD
 - The server's port is reachable only from CloudFront.
 - The bridge holds no Salesforce credentials.
 
-**What protects case details**
-- Salesforce returns a case only when its contact email (or supplied email) matches the signed-in customer's verified email. A wrong email returns no record, the same as an unknown case number, so case numbers cannot be probed.
-- Only public case comments are returned.
-- The query runs with the permissions of the user behind the Intercom Salesforce token, so that user's field access bounds what can be read.
-
 **What does not protect it (by design).**
 - **Changes have no ownership check.** Anyone who can reach the Procedure can ask the agent to change any field on any Case by number, including Owner and Fin's own sync fields (`finai__...`). The agent is told to touch one Case and never delete; those are instructions, not blocks.
-- Cases with no contact email can be changed but never read through Case info, because nothing can match.
-- All returned fields reach Fin, including internal ones such as `IsEscalated` or record IDs. Use the connector's "Hide fields from Fin" setting for any field that should not be shown.
 
-If this goes beyond a PoC, add an ownership check to the change path (the requester's email must match the Case's contact) and use a Salesforce user for Case info that can read only the fields you are willing to expose.
+If this goes beyond a PoC, add an ownership check to the change path (the requester's email must match the Case's contact).
 
 ---
 
@@ -517,7 +478,7 @@ Written at run time and not committed: `.env`, `data/meshmesh-users.json` (per-u
 
 ## 14. Setup and deployment
 
-**Prerequisites:** Python 3.10 or newer (3.11 on the server); for each Fin user, a MeshMesh account with the same email and a Salesforce connection to the org (MeshMesh Studio); an Intercom workspace with Fin, Procedures and Data connectors, and a Salesforce OAuth authentication token for the org (for Case info); an AWS account (for hosting) or `cloudflared` (for a local test).
+**Prerequisites:** Python 3.10 or newer (3.11 on the server); for each Fin user, a MeshMesh account with the same email and a Salesforce connection to the org (MeshMesh Studio); an Intercom workspace with Fin, Procedures and Data connectors; an AWS account (for hosting) or `cloudflared` (for a local test).
 
 ### 14.1 Run locally
 1. Copy `.env.example` to `.env`; set `FIN_BEARER_TOKEN`.
@@ -572,8 +533,6 @@ curl -s -X POST $U/meshmesh/account -H "$H" -H "$C" -d '{"requestor_email":"<you
 | Another email asking for that request's status | "I could not find that request." |
 | Logout | tokens forgotten; MeshMesh refuses the old refresh token (`400 invalid_grant`); the next change asks to connect again |
 
-**Case info live tests in Fin:** case 00001045 with its contact's email returns 1 record (owner, contact, account, status, priority, all custom fields); the same case with another email returns 0 records.
-
 **In the Messenger** (new chat on the page with `?topic=cases`, logged in as the test user):
 
 | Step | Expect |
@@ -612,9 +571,6 @@ On the server, read the log through Systems Manager: `grep case_ /opt/fin-case-b
 | Job fails with "Sandbox not available - please try again" | MeshMesh is busy (seen when two requests start at the same moment) | Send the request again; the bridge does not retry |
 | Job fails listing valid values | The customer asked for a picklist value that does not exist | Expected; the customer picks one of the listed values |
 | Agent reports "org isn't attached" and the change fails | The agent used `sf data update record`, which the sandbox blocks | The prompt and recipe say to use `sf api request rest`; keep that |
-| Case info answers "not found under your email" | The signed-in email does not match the case contact, the case has no contact email, or the case number was not padded to 8 digits | Use a case whose contact is that email; check the connector prompt pads the number |
-| Case info call fails with 401 | The Intercom Salesforce token has expired or was revoked | Reauthenticate the token in Intercom (Settings, Authentication tokens) |
-| Case info is attached to the wrong org | The connector uses a token for another org | Use the token whose org ID matches the org in the query URL |
 | `notify_ready: false`, no completion message | Intercom token or admin ID missing | Run `scripts/add-intercom-secret.sh`, then redeploy |
 | `intercom_notify` logs `failed (401)` or `failed (404)` | Token lacks access, or the conversation ID is wrong or deleted | Check the token's scopes and the `conversation_id` field in the connector body |
 | The completion message shows a person's name and "X joined the conversation" | It was sent as a human admin | Set `INTERCOM_SENDER_ADMIN_ID` to the workspace's Fin admin and redeploy |
@@ -635,6 +591,5 @@ On the server, read the log through Systems Manager: `grep case_ /opt/fin-case-b
 - **Held requests live in memory.** A request waiting for sign-in is lost if the bridge restarts before the user signs in; the user sends it again.
 - **Agent understanding.** Which fields change depends on the agent mapping the customer's words to fields; it reports old and new values every time, and fails rather than guessing on unknown fields or values.
 - **Fin's own wording.** Opening and closing lines such as "Let me look into that for you." and "Anything else I can help you with?" come from Fin, and the instructions written to suppress them are not guaranteed to work. The bot name on the completion message is Fin only because it is posted as the workspace's Fin admin.
-- **Case info depends on one Salesforce user** (the one behind the Intercom token); its access bounds what customers can read. All returned fields reach Fin unless hidden in the connector.
 - **Not verified:** a Wait for reply loop that keeps answering for 7 days (observed across several consecutive questions); behaviour with many simultaneous requests; the greeting workflow on every page that drops the `topic=cases` parameter.
-- **Tested:** generic changes on standard and custom fields, an invalid picklist value, the recipe way, the older request form, request status by conversation, the completion message, and Case info against Salesforce (right and wrong email), on AWS and through the Fin Messenger, against throwaway cases in a Developer Edition org; the 9 offline tests.
+- **Tested:** generic changes on standard and custom fields, an invalid picklist value, the recipe way, the older request form, request status by conversation, the completion message, on AWS and through the Fin Messenger, against throwaway cases in a Developer Edition org; the 9 offline tests.

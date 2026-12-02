@@ -6,7 +6,7 @@
 Each request runs in the requester's own MeshMesh account (by requestor_email). A user who is not signed in gets
 login_required with a link; after sign-in (GET /meshmesh/connect -> MeshMesh -> GET /oauth/callback) the held request runs.
 Both change endpoints answer 202 at once. When the job ends, the result is posted into the Fin conversation as Fin
-(intercom.py), and also to callback_url if one was sent. Case details are read by Fin straight from Salesforce, not here.
+(intercom.py), and also to callback_url if one was sent.
 Auth: Authorization: Bearer <FIN_BEARER_TOKEN>. No validation or policy by design."""
 import hashlib, hmac, html, json, socket, threading, uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
